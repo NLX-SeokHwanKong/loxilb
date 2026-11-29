@@ -2865,7 +2865,19 @@ func (R *RuleH) drainableEndpoint(key string) bool {
 
 // SetEPHostState - Set an end-point host state
 // It will return 0 and nil error, else appropriate return code and error string will be set
+// SetEPHostState is called under the loxinet rule lock. Apply an accepted
+// administrative state change after releasing the endpoint lock.
 func (R *RuleH) SetEPHostState(hostName string, epPort uint16, epProto string, state string) (int, error) {
+	rc, err := R.setEPHostState(hostName, epPort, epProto, state)
+	if host := net.ParseIP(hostName); err == nil && host != nil &&
+		(state == cmn.HostStateDrain || state == cmn.HostStateGreen) &&
+		(epPort == 0 || epProto == HostProbeConnectUDP) {
+		R.syncMonitoredQuicHealthForHost(host, epPort)
+	}
+	return rc, err
+}
+
+func (R *RuleH) setEPHostState(hostName string, epPort uint16, epProto string, state string) (int, error) {
 
 	if state != cmn.HostStateGreen && state != cmn.HostStateYellow && state != cmn.HostStateRed && state != cmn.HostStateDrain {
 		return RuleEpHostUnkErr, errors.New("unknown ep-host-state")
@@ -2897,12 +2909,6 @@ func (R *RuleH) SetEPHostState(hostName string, epPort uint16, epProto string, s
 			return RuleEpHostUnkErr, errors.New("drain requires an endpoint referenced by a monitored mvfst-v3 quic-cid rule")
 		}
 		ep.hostState = state
-		if state == cmn.HostStateDrain && mh.quicHealthWake != nil {
-			select {
-			case mh.quicHealthWake <- struct{}{}:
-			default:
-			}
-		}
 		tk.LogIt(tk.LogDebug, "ep %s - %s\n", ep.epKey, ep.hostState)
 	} else {
 		for _, ep := range R.epMap {
@@ -3213,11 +3219,27 @@ func (R *RuleH) probeEPHostSnapshot(ep *epHost, next epHost) {
 
 // syncMonitoredQuicHealth runs under the same lock as rule API updates.
 func (R *RuleH) syncMonitoredQuicHealth() {
+	R.syncMonitoredQuicHealthForHost(nil, 0)
+}
+
+func (R *RuleH) syncMonitoredQuicHealthForHost(host net.IP, port uint16) {
 	for _, rule := range R.tables[RtLB].eMap {
 		action, ok := rule.act.action.(*ruleLBActs)
 		if !ok || !rule.hChk.actChk || action.sel != cmn.LbSelQuicCID ||
 			action.quicProfile != cmn.QuicLbProfileMvfstV3 {
 			continue
+		}
+		if host != nil {
+			matches := false
+			for _, endpoint := range action.endPoints {
+				if endpoint.xIP.Equal(host) && (port == 0 || endpoint.xPort == port) {
+					matches = true
+					break
+				}
+			}
+			if !matches {
+				continue
+			}
 		}
 		if R.syncEPHostState2Rule(rule, true) {
 			rule.DP(DpCreate)

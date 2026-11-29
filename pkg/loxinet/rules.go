@@ -303,29 +303,30 @@ type ruleProbe struct {
 }
 
 type ruleEnt struct {
-	zone     *Zone
-	ruleNum  uint64
-	sync     DpStatusT
-	tuples   ruleTuples
-	ci       string
-	hChk     ruleProbe
-	managed  bool
-	bgp      bool
-	addrRslv bool
-	sT       time.Time
-	iTO      uint32
-	pTO      uint32
-	act      ruleAct
-	privIP   net.IP
-	secIP    []ruleLBSIP
-	stat     ruleStat
-	name     string
-	inst     string
-	secMode  cmn.LBSec
-	ppv2En   bool
-	egress   bool
-	srcList  []*allowedSrcElem
-	locIPs   map[string]struct{}
+	zone                *Zone
+	ruleNum             uint64
+	sync                DpStatusT
+	tuples              ruleTuples
+	ci                  string
+	hChk                ruleProbe
+	managed             bool
+	bgp                 bool
+	addrRslv            bool
+	quicCTFlushDeferred bool
+	sT                  time.Time
+	iTO                 uint32
+	pTO                 uint32
+	act                 ruleAct
+	privIP              net.IP
+	secIP               []ruleLBSIP
+	stat                ruleStat
+	name                string
+	inst                string
+	secMode             cmn.LBSec
+	ppv2En              bool
+	egress              bool
+	srcList             []*allowedSrcElem
+	locIPs              map[string]struct{}
 }
 
 type ruleTable struct {
@@ -1978,9 +1979,10 @@ func (R *RuleH) AddLbRule(serv cmn.LbServiceArg, servSecIPs []cmn.LbSecIPArg, al
 			return RuleExistsErr, errors.New("lbrule-exist error: cant modify fullproxy rule mode")
 		}
 
-		if eRule.act.action.(*ruleLBActs).mode == cmn.LBModeFullProxy || len(retEps) > MaxLBEndPoints {
+		resetAllEndpoints := len(retEps) > MaxLBEndPoints
+		if eRule.act.action.(*ruleLBActs).mode == cmn.LBModeFullProxy || resetAllEndpoints {
 			eRule.DP(DpRemove)
-			if len(retEps) > MaxLBEndPoints {
+			if resetAllEndpoints {
 				tk.LogIt(tk.LogInfo, "lb-rule %s-%v-%s reset all end-points (too many)\n", serv.ServIP, serv.ServPort, serv.Proto)
 				delEps = eRule.act.action.(*ruleLBActs).endPoints
 				retEps = lBActs.endPoints
@@ -2072,6 +2074,9 @@ func (R *RuleH) AddLbRule(serv cmn.LbServiceArg, servSecIPs []cmn.LbSecIPArg, al
 		eRule.DP(DpCreate)
 		DpBrokerSyncBarrier(mh.dp)
 		R.flushLBCtEntries(eRule, CtFlushRidZeroOnly)
+		if !R.flushQuicLBCtAfterDeferredInstall(eRule) {
+			R.flushQuicLBCtAfterEndpointUpdate(eRule, resetAllEndpoints)
+		}
 
 		return 0, nil
 	} else if serv.Oper == cmn.LBOPDetach {
@@ -2165,6 +2170,11 @@ func (R *RuleH) AddLbRule(serv cmn.LbServiceArg, servSecIPs []cmn.LbSecIPArg, al
 	r.DP(DpCreate)
 	DpBrokerSyncBarrier(mh.dp)
 	R.flushLBCtEntries(r, CtFlushRidZeroOnly)
+	if r.addrRslv && quicLBCtFlushSupported(r, &lBActs) {
+		r.quicCTFlushDeferred = true
+	} else {
+		R.flushQuicLBCtEntries(r, &lBActs)
+	}
 	R.addVIPSys(r)
 	tk.LogIt(tk.LogDebug, "lb-rule added - %d:%s-%s\n", r.ruleNum, r.tuples.String(), r.act.String())
 
@@ -3234,11 +3244,14 @@ func (R *RuleH) RulesSync() {
 			}
 		}
 		if rlChg {
-			// Dont support modify currently
+			// Host address changes still replace the datapath rule.
 			rule.DP(DpRemove)
-			rule.DP(DpCreate)
-		} else if rule.sync != 0 || rChg {
-			rule.DP(DpCreate)
+		}
+		if rlChg || rule.sync != 0 || rChg || (rule.quicCTFlushDeferred && !rule.addrRslv) {
+			if rule.DP(DpCreate) == 0 && rule.quicCTFlushDeferred {
+				DpBrokerSyncBarrier(mh.dp)
+				R.flushQuicLBCtAfterDeferredInstall(rule)
+			}
 		}
 
 		if !rule.hChk.actChk {

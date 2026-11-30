@@ -205,6 +205,8 @@ func (na *NetAPIStruct) NetNeighGet() ([]cmn.NeighMod, error) {
 	if na.BgpPeerMode {
 		return nil, errors.New("running in bgp only mode")
 	}
+	mh.mtx.RLock()
+	defer mh.mtx.RUnlock()
 	ret, err := mh.zr.Nh.NeighGet()
 	return ret, err
 }

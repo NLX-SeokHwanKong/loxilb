@@ -1,0 +1,42 @@
+name: Fork Go package tests
+
+on:
+  pull_request:
+    branches: [feat/quic-cid-lb]
+  push:
+    branches: [feat/quic-cid-lb]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go-package-tests:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Build and test Go packages
+        run: |
+          docker run --rm --privileged --ulimit memlock=-1:-1 \
+            -v "$PWD:/work" -w /work golang:1.25-bookworm \
+            bash -euo pipefail -c "
+              apt-get update
+              DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+                bpftool build-essential clang-14 llvm-14 gcc-multilib \
+                libbsd-dev libelf-dev libpcap-dev libssl-dev zlib1g-dev \
+                pkg-config bison flex dwarves sudo iproute2 net-tools bridge-utils
+              install -m 0755 loxilb-ebpf/utils/mkllb_bpffs.sh /usr/local/sbin/mkllb_bpffs
+              mkdir -p /opt/loxilb/dp
+              mount -t bpf bpf /opt/loxilb/dp
+              git config --global --add safe.directory '*'
+              make build CLANG=clang-14 LLC=llc-14
+              go test ./pkg/loxinet/... ./pkg/utils/... ./api/loxinlp/...
+            "

@@ -631,6 +631,17 @@ func ArpReqWithCtx(ctx context.Context, rCh chan<- int, AdvIP net.IP, ifName str
 	}
 }
 
+// requestKernelARP asks the kernel to start IPv4 neighbor discovery.
+func requestKernelARP(linkIndex int, target net.IP, set func(*nlp.Neigh) error) error {
+	return set(&nlp.Neigh{
+		LinkIndex: linkIndex,
+		Family:    unix.AF_INET,
+		State:     nlp.NUD_NONE,
+		Flags:     nlp.NTF_USE,
+		IP:        target.To4(),
+	})
+}
+
 // ArpResolver - Try to resolve ARP for given address
 func ArpResolver(dIP uint32) {
 	var gw net.IP
@@ -656,6 +667,9 @@ func ArpResolver(dIP uint32) {
 			return
 		}
 		ifName = link.Attrs().Name
+		if requestKernelARP(r.LinkIndex, gw, nlp.NeighSet) == nil {
+			return
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		rCh := make(chan int)

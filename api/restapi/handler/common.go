@@ -113,7 +113,7 @@ func ResultErrorResponseErrorMessage(msg string) *models.Error {
 		"malformed service proto", "unknown work type", "unknown log level", "unknown ep-host-state",
 		"host-args unknown probe", "unknown probe port", "vxlan can not be tagged",
 		"range", "overflow", "fwmark", "rule-mark error", "rule-snat error",
-		"rule-allowed-src error", "service-args error", "non-udp-n3-args error",
+		"rule-allowed-src error", "service-args error", "non-udp-n3-args error", "quic-cid-args error",
 		"secondaryip-args", "serv-port-args range", "endpoints-range",
 		"source address malformed", "address malformed", "remoteip address malformed",
 		"ip address parse error", "myip address parse error",

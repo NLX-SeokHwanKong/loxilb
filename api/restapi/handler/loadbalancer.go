@@ -56,6 +56,19 @@ func ConfigPostLoadbalancer(params operations.PostConfigLoadbalancerParams, prin
 	lbRules.Serv.HostUrl = params.Attr.ServiceArguments.Host
 	lbRules.Serv.ProxyProtocolV2 = params.Attr.ServiceArguments.Proxyprotocolv2
 	lbRules.Serv.Egress = params.Attr.ServiceArguments.Egress
+	q := params.Attr.ServiceArguments.QuicLb
+	if lbRules.Serv.Sel == cmn.LbSelQuicCID && q == nil {
+		return &ErrorResponse{Payload: ResultErrorResponseErrorMessage("quic-cid-args error: sel=7 requires quicLb")}
+	}
+	if q != nil {
+		if q.SidLen == nil || *q.SidLen != cmn.QuicLbSidLen {
+			return &ErrorResponse{Payload: ResultErrorResponseErrorMessage("quic-cid-args error: sidLen must be 4")}
+		}
+		if q.Cr == nil || *q.Cr < 0 || *q.Cr > cmn.QuicLbCrMax {
+			return &ErrorResponse{Payload: ResultErrorResponseErrorMessage("quic-cid-args error: cr must be 0 to 7")}
+		}
+		lbRules.Serv.QuicLb = &cmn.QuicLbArg{SidLen: uint8(*q.SidLen), Cr: uint8(*q.Cr)}
+	}
 
 	if lbRules.Serv.Proto == "sctp" {
 		for _, data := range params.Attr.SecondaryIPs {
@@ -257,6 +270,10 @@ func ConfigGetLoadbalancer(params operations.GetConfigLoadbalancerAllParams, pri
 		tmpSvc.Host = lb.Serv.HostUrl
 		tmpSvc.Proxyprotocolv2 = lb.Serv.ProxyProtocolV2
 		tmpSvc.Egress = lb.Serv.Egress
+		if lb.Serv.QuicLb != nil {
+			sidLen, cr := int64(lb.Serv.QuicLb.SidLen), int64(lb.Serv.QuicLb.Cr)
+			tmpSvc.QuicLb = &models.LoadbalanceEntryServiceArgumentsQuicLb{SidLen: &sidLen, Cr: &cr}
+		}
 
 		tmpLB.ServiceArguments = &tmpSvc
 

@@ -34,9 +34,15 @@ jobs:
                 libbsd-dev libelf-dev libpcap-dev libssl-dev zlib1g-dev \
                 pkg-config bison flex dwarves sudo iproute2 net-tools bridge-utils
               install -m 0755 loxilb-ebpf/utils/mkllb_bpffs.sh /usr/local/sbin/mkllb_bpffs
+              mkdir -p /opt/loxilb
               mkdir -p /opt/loxilb/dp
               mount -t bpf bpf /opt/loxilb/dp
               git config --global --add safe.directory '*'
               make build CLANG=clang-14 LLC=llc-14
+              install -m 0644 -t /opt/loxilb \
+                loxilb-ebpf/kernel/llb_ebpf_main.o loxilb-ebpf/kernel/llb_ebpf_emain.o \
+                loxilb-ebpf/kernel/llb_xdp_main.o loxilb-ebpf/kernel/llb_kern_mon.o \
+                loxilb-ebpf/kernel/llb_kern_sock.o loxilb-ebpf/kernel/llb_kern_sockmap.o \
+                loxilb-ebpf/kernel/llb_kern_sockstream.o loxilb-ebpf/kernel/llb_kern_sockdirect.o
               go test ./pkg/loxinet/... ./pkg/utils/... ./api/loxinlp/...
             "

@@ -327,18 +327,20 @@ type LBDpWorkQ struct {
 
 // LBCtDpWorkQ - work queue entry for service-level CT/FC cleanup
 type LBCtDpWorkQ struct {
-	ZoneNum   int
-	ServiceIP net.IP
-	L4Port    uint16
-	Proto     uint8
-	BlockNum  uint32
-	RuleID    uint32
-	FlushMode uint8
+	ServiceIPv4s []net.IP
+	ZoneNum      int
+	ServiceIP    net.IP
+	L4Port       uint16
+	Proto        uint8
+	BlockNum     uint32
+	RuleID       uint32
+	FlushMode    uint8
 }
 
 const (
 	CtFlushRidMatchOrZero uint8 = iota
 	CtFlushRidZeroOnly
+	CtFlushRidZeroNoNAT
 )
 
 // LBSessionResetWorkQ - Load balancer session reset work queue

@@ -43,6 +43,7 @@ int bpf_map_lookup_elem(int fd, const void *key, void *value);
 int bpf_map_update_elem(int fd, const void *key, const void *value, __u64 flags);
 int bpf_obj_get(const char *pathname);
 int llb_flush_ct_by_nat(void *k, uint32_t rid);
+int llb_flush_ct_by_nat_v4_set(void *k, const uint32_t *addresses, size_t count);
 extern void goMapNotiHandler(struct ll_dp_map_notif *);
 extern void goProxyEntCollector(struct dp_proxy_ct_ent *);
 extern void goLinuxArpResolver(unsigned int);
@@ -1284,12 +1285,36 @@ func (e *DpEbpfH) DpLBRuleDel(w *LBDpWorkQ) int {
 
 // DpLBCtFlush - cleanup CT/FC entries for a specific LB service tuple
 func (e *DpEbpfH) DpLBCtFlush(w *LBCtDpWorkQ) int {
-	if w == nil || w.ServiceIP == nil || w.Proto == 0 {
+	if w == nil || w.Proto == 0 || (w.ServiceIP == nil && len(w.ServiceIPv4s) == 0) {
 		return -1
 	}
 
 	key := new(natKey)
-	key.daddr = [4]C.uint{0, 0, 0, 0}
+	key.dport = C.ushort(tk.Htons(w.L4Port))
+	key.l4proto = C.ushort(w.Proto)
+	key.zone = C.ushort(w.ZoneNum)
+
+	if len(w.ServiceIPv4s) != 0 {
+		if w.FlushMode != CtFlushRidZeroNoNAT || w.Proto != 17 || w.ServiceIP != nil {
+			return -1
+		}
+		addresses := make([]C.uint32_t, 0, len(w.ServiceIPv4s))
+		for _, address := range w.ServiceIPv4s {
+			ip := address.To4()
+			if ip == nil || ip.IsUnspecified() || ip.IsLoopback() {
+				return -1
+			}
+			addresses = append(addresses, C.uint32_t(tk.IPtonl(ip)))
+		}
+		aged := int(C.llb_flush_ct_by_nat_v4_set(unsafe.Pointer(key), &addresses[0], C.size_t(len(addresses))))
+		if aged < 0 {
+			return aged
+		}
+		tk.LogIt(tk.LogDebug, "[DP] LB CT flush IPv4 set size=%d port=%d zone=%d aged=%d\n",
+			len(addresses), w.L4Port, w.ZoneNum, aged)
+		return 0
+	}
+
 	if tk.IsNetIPv4(w.ServiceIP.String()) {
 		key.daddr[0] = C.uint(tk.IPtonl(w.ServiceIP))
 		key.v6 = 0
@@ -1298,22 +1323,24 @@ func (e *DpEbpfH) DpLBCtFlush(w *LBCtDpWorkQ) int {
 		key.v6 = 1
 	}
 
-	key.dport = C.ushort(tk.Htons(w.L4Port))
-	key.l4proto = C.ushort(w.Proto)
-	key.zone = C.ushort(w.ZoneNum)
-
 	rid := w.RuleID
 	if rid == 0 {
 		rid = w.BlockNum
 	}
 
 	encodedRid := rid
-	if w.FlushMode == CtFlushRidZeroOnly {
+	switch w.FlushMode {
+	case CtFlushRidZeroOnly:
 		encodedRid = rid | (1 << 31)
+	case CtFlushRidZeroNoNAT:
+		encodedRid = rid | (1 << 30)
 	}
 
 	ret := int(C.llb_flush_ct_by_nat(unsafe.Pointer(key), C.uint(encodedRid)))
 	if ret < 0 {
+		if w.FlushMode == CtFlushRidZeroNoNAT {
+			return ret
+		}
 		C.llb_age_map_entries(C.LL_DP_CT_MAP)
 		C.llb_age_map_entries(C.LL_DP_FCV4_MAP)
 		return ret

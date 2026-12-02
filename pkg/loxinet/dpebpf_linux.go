@@ -284,6 +284,8 @@ func DpEbpfSetLogLevel(logLevel tk.LogLevelT) {
 	C.loxilb_set_loglevel(&cfg)
 }
 
+var quicCidLoaded bool
+
 // DpEbpfInit - initialize the ebpf dp subsystem
 func DpEbpfInit(clusterEn, rssEn, egrHooks, localSockPolicy, sockMapEn bool, nodeNum int, disBPF bool, logLevel tk.LogLevelT) *DpEbpfH {
 	var cfg C.struct_ebpfcfg
@@ -322,6 +324,7 @@ func DpEbpfInit(clusterEn, rssEn, egrHooks, localSockPolicy, sockMapEn bool, nod
 	DpEbpfDPLogLevel(&cfg, logLevel)
 
 	C.loxilb_main(&cfg)
+	quicCidLoaded = C.llb_dp_quic_cid_avail() != 0
 
 	// Make sure to unload eBPF programs at init time
 	ifList, err := net.Interfaces()
@@ -1216,9 +1219,8 @@ func DpLBRuleMod(w *LBDpWorkQ) int {
 	return EbpfErrWqUnk
 }
 
-// quicCidStatsFd - opens the selector's counter map. libloxilbdp has no table entry
-// for it, so it is reached through its pin. The map does not exist in a datapath
-// built without the selector, which gives a negative fd
+// quicCidStatsFd - opens the selector's counter map by its pin. A pin can
+// survive replacement of the object that originally created the map.
 func quicCidStatsFd() C.int {
 	path := C.CString(C.LLB_DB_MAP_PDIR + "/quic_cid_stats")
 	defer C.free(unsafe.Pointer(path))
@@ -1227,6 +1229,9 @@ func quicCidStatsFd() C.int {
 
 // DpQuicCidAvail - tells whether the datapath has the QUIC CID selector
 func DpQuicCidAvail() bool {
+	if !quicCidLoaded {
+		return false
+	}
 	fd := quicCidStatsFd()
 	if fd < 0 {
 		return false

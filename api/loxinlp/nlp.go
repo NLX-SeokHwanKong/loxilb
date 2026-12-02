@@ -143,7 +143,9 @@ func applyLoadBalancerConfig() bool {
 		return false
 	}
 	for _, lb := range resp.Attr {
-		hooks.NetLbRuleAdd(&lb)
+		if _, err := hooks.NetLbRuleAdd(&lb); err != nil && lb.Serv.Sel == cmn.LbSelQuicCID {
+			tk.LogIt(tk.LogError, "nlp: Failed to restore LB rule %s:%d/%s: %v\n", lb.Serv.ServIP, lb.Serv.ServPort, lb.Serv.Proto, err)
+		}
 	}
 	return true
 }

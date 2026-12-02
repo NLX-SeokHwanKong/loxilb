@@ -44,6 +44,18 @@ jobs:
                 loxilb-ebpf/kernel/llb_xdp_main.o loxilb-ebpf/kernel/llb_kern_mon.o \
                 loxilb-ebpf/kernel/llb_kern_sock.o loxilb-ebpf/kernel/llb_kern_sockmap.o \
                 loxilb-ebpf/kernel/llb_kern_sockstream.o loxilb-ebpf/kernel/llb_kern_sockdirect.o
-              go test ./pkg/loxinet/... ./pkg/utils/... ./api/loxinlp/...
+              go test -count=1 ./pkg/loxinet/... ./pkg/utils/... ./api/loxinlp/...
               go test ./api/restapi/handler/...
+              go test -c -o /tmp/loxinet-quic-cid.test ./pkg/loxinet
+              for egress in on off; do
+                LOXILB_TEST_QUIC_CID_RETAINED_PIN=default_egress_\$egress unshare --net /tmp/loxinet-quic-cid.test \
+                  -test.v -test.run '^TestQuicCIDAdmission$'
+              done
+              bpftool map show pinned /opt/loxilb/dp/bpf/quic_cid_stats
+              make -C loxilb-ebpf/kernel -W ../common/common.mk CLANG=clang-14 LLC=llc-14 QUIC_CID=0 \
+                llb_xdp_main.o llb_ebpf_main.o llb_ebpf_emain.o
+              for egress in on off; do
+                LOXILB_TEST_QUIC_CID_RETAINED_PIN=compile_off_egress_\$egress unshare --net /tmp/loxinet-quic-cid.test \
+                  -test.v -test.run '^TestQuicCIDAdmission$'
+              done
             "

@@ -17,10 +17,13 @@
 package loxinet
 
 import (
+	"bytes"
 	"os"
+	"os/exec"
 	"testing"
 
 	cmn "github.com/loxilb-io/loxilb/common"
+	opts "github.com/loxilb-io/loxilb/options"
 )
 
 func TestValidateQuicCidRule(t *testing.T) {
@@ -91,5 +94,67 @@ func TestQuicCIDUnavailableRejectsRule(t *testing.T) {
 	rc, err := (&RuleH{}).AddLbRule(service, nil, nil, endpoints)
 	if rc != RuleArgsErr || err == nil || err.Error() != "quic-cid-args error: datapath built without the selector" {
 		t.Fatalf("rc=%d, err=%v, want unavailable selector rule error", rc, err)
+	}
+}
+
+func TestQuicCIDAdmission(t *testing.T) {
+	name := os.Getenv("LOXILB_TEST_QUIC_CID_RETAINED_PIN")
+	if name == "" {
+		t.Skip("requires the selected datapath objects and a pin on private bpffs")
+	}
+
+	// CI selects one case per process because loxiNetInit owns process-wide state.
+	tests := map[string]struct {
+		egress     bool
+		wantAccept bool
+	}{
+		"default_egress_on":      {egress: true, wantAccept: true},
+		"default_egress_off":     {wantAccept: true},
+		"compile_off_egress_on":  {egress: true},
+		"compile_off_egress_off": {},
+	}
+	test, ok := tests[name]
+	if !ok {
+		t.Fatalf("unknown QUIC CID admission case %q", name)
+	}
+
+	opts.Opts.NoNlp = true
+	opts.Opts.NoAPI = true
+	opts.Opts.CPUProfile = "none"
+	opts.Opts.K8sAPI = "none"
+	opts.Opts.ClusterNodes = "none"
+	opts.Opts.EgrHooks = test.egress
+	loxiNetInit()
+	if mh.zr == nil {
+		t.Fatal("loxinet startup failed")
+	}
+
+	for _, hook := range []string{"ingress", "egress"} {
+		filters, err := exec.Command("tc", "filter", "show", "dev", "llb0", hook).CombinedOutput()
+		wantAttached := hook == "ingress" || test.egress
+		if err != nil || bytes.Contains(filters, []byte("tc_packet_func")) != wantAttached {
+			t.Fatalf("management TC %s want attached=%t: %v\n%s", hook, wantAttached, err, filters)
+		}
+	}
+	if _, _, _, ok := DpQuicCidStatsGet(0); !ok {
+		t.Fatal("quic_cid_stats pin could not be opened and read")
+	}
+	t.Logf("%s: quic_cid_stats pin opened and read after startup", name)
+
+	rule := cmn.LbRuleMod{
+		Serv: cmn.LbServiceArg{
+			ServIP: "192.0.2.10", ServPort: 443, Proto: "udp", Sel: cmn.LbSelQuicCID,
+			QuicLb: &cmn.QuicLbArg{SidLen: 4, Cr: 3},
+		},
+		Eps: []cmn.LbEndPointArg{{EpIP: "198.51.100.1", EpPort: 443}},
+	}
+	rc, err := NetAPIInit(false).NetLbRuleAdd(&rule)
+	t.Logf("selector-7 admission rc=%d err=%v", rc, err)
+	if test.wantAccept {
+		if rc != 0 || err != nil {
+			t.Fatal("want accepted selector-7 rule")
+		}
+	} else if rc != RuleArgsErr || err == nil || err.Error() != "quic-cid-args error: datapath built without the selector" {
+		t.Fatal("want unavailable selector rule error")
 	}
 }

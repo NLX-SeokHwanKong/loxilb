@@ -57,11 +57,16 @@ done
 
 # The off image provides the native test entry point, compile-off objects
 # and runner tools. Admission runs both the default and compile-off objects.
-# Pass the evidence through stdout so that root inside Docker never owns the
-# Actions evidence directory. pipefail rejects an interrupted admission run.
+# The test log goes through stdout. Raw BTF, syscall traces and hook readback
+# go into a separate mount so they survive a failed verdict.
+mkdir "$evidence/runtime"
+cc -Wall -Wextra -Werror -shared -fPIC -o "$work/admission-program-id.so" \
+    "$here/admission-program-id.c" -ldl
 docker run --rm --pull=never --network none --privileged --ulimit memlock=-1:-1 \
     --mount "type=bind,src=$work/default,dst=/default,readonly" \
     --mount "type=bind,src=$here,dst=/harness,readonly" \
+    --mount "type=bind,src=$work/admission-program-id.so,dst=/admission-program-id.so,readonly" \
+    --mount "type=bind,src=$evidence/runtime,dst=/admission-evidence" \
     --entrypoint bash "$off_tag" /harness/admission-container.sh | tee "$evidence/admission.log"
 python3 -B "$here/verdict.py" admission "$evidence"
 

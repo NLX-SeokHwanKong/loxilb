@@ -1,6 +1,7 @@
 """Synthetic offline receipts. No container, namespace, socket or traffic is started."""
 from copy import deepcopy
 import ipaddress
+import json
 from pathlib import Path
 import socket
 import struct
@@ -84,6 +85,44 @@ def set_rebinding_cid(data, cid):
         data["wire"][label][1].update(cid=cid, sha256=digest)
 
 
+def synthetic_btf(active, function):
+    lines = ["[1] INT 'int' size=4 bits_offset=0 nr_bits=32 encoding=SIGNED",
+             "[2] VAR 'other_map' type_id=1, linkage=global",
+             f"[3] FUNC '{function}' type_id=1 linkage=global"]
+    if active:
+        lines.append("[4] VAR 'quic_cid_stats' type_id=1, linkage=global")
+    lines += [f"[5] DATASEC '.maps' size=0 vlen={2 if active else 1}",
+              "\ttype_id=2 offset=0 size=4 (VAR 'other_map')"]
+    if active:
+        lines.append("\ttype_id=4 offset=0 size=4 (VAR 'quic_cid_stats')")
+    return "\n".join(lines) + "\n"
+
+
+def synthetic_attachment(hook, obj, fd, prog_id):
+    """A constructed same-thread object open, load, attach and route ACK."""
+    if hook == "xdp":
+        kind, name = "XDP", "xdp_packet_func"
+        message = 'RTM_SETLINK, nlmsg_flags=NLM_F_REQUEST|NLM_F_ACK, nlmsg_seq=100, nlmsg_pid=0}, '
+        message += f'{{ifi_index=if_nametoindex("llb0")}}, [{{{{nla_len=8, nla_type=IFLA_XDP_FD}}, {fd}}}]]'
+    else:
+        kind, name = "SCHED_CLS", "tc_packet_func_"
+        parent = "0xfffffff2" if hook == "ingress" else "0xfffffff3"
+        message = 'RTM_NEWTFILTER, nlmsg_flags=NLM_F_REQUEST|NLM_F_ACK, nlmsg_seq=100, nlmsg_pid=0}, '
+        message += f'{{tcm_ifindex=if_nametoindex("llb0"), tcm_parent={parent}, tcm_info=0}}, '
+        message += f'[{{{{nla_len=8, nla_type=TCA_BPF_FD}}, {fd}}}]]'
+    marker = f"QLB_ATTACH_ID 5 100 {fd} {prog_id}"
+    count = len(marker) + 1
+    return [
+        f'openat(AT_FDCWD, "/opt/loxilb/{obj}", O_RDONLY) = 7',
+        f'bpf(BPF_PROG_LOAD, {{prog_type=BPF_PROG_TYPE_{kind}, insn_cnt=44, prog_name="{name}"}}, 148) = {fd}',
+        f'write(2, "{marker}\\n", {count}) = {count}',
+        f'sendto(5, [{{nlmsg_len=64, nlmsg_type={message}, 64, 0, NULL, 0) = 64',
+        'recvmsg(5, {msg_iov=[{iov_base=[{nlmsg_len=36, nlmsg_type=NLMSG_ERROR, nlmsg_seq=100, nlmsg_pid=1},'
+        ' {error=0, msg={nlmsg_len=64}}], iov_len=36}]}, 0) = 36',
+        'close(5) = 0',
+    ]
+
+
 def synthetic_admission(evidence, *, missing=False, no_compile_proof=False, wrong_pin=False):
     for flavor, active in (("default", True), ("compile-off", False)):
         artifacts = evidence / f"{flavor}-compiler"
@@ -101,16 +140,28 @@ def synthetic_admission(evidence, *, missing=False, no_compile_proof=False, wron
             name = f"{flavor}_egress_{egress}"
             if missing and name == "compile_off_egress_off":
                 continue
-            for obj in OBJECTS:
-                log.append(f"OBJECT {name} {obj} {sha((obj+flavor).encode())} {int(active)}")
+            capture = evidence / "runtime" / name
+            capture.mkdir(parents=True)
+            xdp, tc, trace = [], [], []
+            for number, (obj, hook) in enumerate(zip(OBJECTS, ("xdp", "ingress", "egress")), 10):
+                digest = sha((obj + flavor).encode())
+                log.append(f"OBJECT {name} {obj} {digest}")
+                function = "xdp_packet_func" if hook == "xdp" else "tc_packet_func_fast"
+                (capture / f"{obj}.{digest}.btf").write_text(synthetic_btf(active, function))
+                if hook == "egress" and egress == "off":
+                    continue
+                attached = {"id": number + 4000, "ifindex": 2, "devname": "llb0"}
+                if hook == "xdp":
+                    xdp.append(attached)
+                else:
+                    tc.append(dict(attached, kind=f"clsact/{hook}"))
+                if not (no_compile_proof and not active and hook == "xdp"):
+                    trace.extend(synthetic_attachment(hook, obj, number, attached["id"]))
+            (capture / "attachments.json").write_text(json.dumps([{"xdp": xdp, "tc": tc}]))
+            (capture / "trace.1000").write_text("\n".join(trace) + "\n")
             log += [f"{name}: quic_cid_stats pin opened and read after startup",
                     f"selector-7 admission {'rc=0 err=<nil>' if active else 'rc=1 err=datapath built without the selector'}",
                     "--- PASS: TestQuicCIDAdmission (1.00s)"]
-            for obj in OBJECTS:
-                if no_compile_proof and not active and obj == OBJECTS[0]:
-                    continue
-                log += [f'LOAD {name} {obj} openat(AT_FDCWD, "/opt/loxilb/{obj}", O_RDONLY) = 7',
-                        f"LOAD {name} {obj} bpf(BPF_PROG_LOAD, ...) = 8"]
             log.append(f"CASE {name} {'-' if active else '11'} {12 if wrong_pin and not active else 11}")
     (evidence / "admission.log").write_text("\n".join(log))
 

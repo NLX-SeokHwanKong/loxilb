@@ -9,6 +9,11 @@ from subprocess import SubprocessError
 import sys
 
 OBJECTS = ("llb_xdp_main.o", "llb_ebpf_main.o", "llb_ebpf_emain.o")
+ADMISSION_HOOKS = {
+    "xdp": (OBJECTS[0], "XDP", "xdp_packet_func"),
+    "ingress": (OBJECTS[1], "SCHED_CLS", "tc_packet_func_fast"),
+    "egress": (OBJECTS[2], "SCHED_CLS", "tc_packet_func_fast"),
+}
 COUNTERS = ("routed", "unroutable", "miss")
 CLIENT = "198.18.251.2"
 VIP = "198.18.251.1"
@@ -60,6 +65,177 @@ def compiler_evidence(directory, enabled):
     return records
 
 
+def check_btf(path, enabled, function):
+    require(path.is_file(), f"missing raw BTF evidence: {path.name}")
+    raw = path.read_text()
+    require(len(re.findall(rf"^\[\d+\] FUNC '{function}' type_id=\d+ linkage=global$", raw, re.M)) == 1,
+            f"{path.name}: missing or ambiguous BTF program declaration")
+    sections = re.split(r"(?=^\[\d+\] )", raw, flags=re.M)
+    maps = [section for section in sections if re.match(r"^\[\d+\] DATASEC '\.maps' ", section)]
+    require(len(maps) == 1, f"{path.name}: missing or ambiguous BTF .maps section")
+    header, *members = maps[0].splitlines()
+    count = re.fullmatch(r"\[\d+\] DATASEC '\.maps' size=\d+ vlen=(\d+)", header)
+    entries = [re.fullmatch(r"\s+type_id=(\d+) offset=\d+ size=[1-9]\d*(?: \(VAR '([^']+)'\))?", row)
+               for row in members]
+    require(count and len(members) == int(count[1]) and all(entries), f"{path.name}: malformed BTF .maps section")
+    vars_by_id = {}
+    for type_id, name in re.findall(r"^\[(\d+)\] VAR '([^']+)' ", raw, re.M):
+        require(type_id not in vars_by_id, f"{path.name}: duplicate BTF variable ID")
+        vars_by_id[type_id] = name
+    member_ids = [entry[1] for entry in entries]
+    require(len(set(member_ids)) == len(member_ids)
+            and all(entry[1] in vars_by_id and entry[2] in (None, vars_by_id[entry[1]]) for entry in entries),
+            f"{path.name}: unresolved or contradictory .maps reference")
+    declarations = re.findall(r"^\[(\d+)\] VAR 'quic_cid_stats'(.*)$", raw, re.M)
+    references = [entry[1] for entry in entries if entry[2] == "quic_cid_stats"]
+    require(len(re.findall(r"^\s+type_id=.* \(VAR 'quic_cid_stats'\)$", raw, re.M)) == len(references),
+            f"{path.name}: CID map reference outside .maps")
+    if not enabled:
+        require(not declarations and not references, f"{path.name}: unexpected CID map evidence in compile-off BTF")
+        return
+    require(len(declarations) == 1 and re.fullmatch(r" type_id=\d+, linkage=global", declarations[0][1]),
+            f"{path.name}: missing or ambiguous CID map declaration")
+    var_id = declarations[0][0]
+    memberships = [entry for entry in entries if entry[1] == var_id]
+    require(len(re.findall(rf"^\[{var_id}\] ", raw, re.M)) == 1
+            and len(memberships) == 1 and memberships[0][2] in (None, "quic_cid_stats")
+            and references in ([], [var_id]), f"{path.name}: contradictory CID map membership")
+
+
+def datapath_load(line, kind, function):
+    """Return the loaded FD only for the exact program type and kernel name."""
+    match = re.fullmatch(r'bpf\(BPF_PROG_LOAD, \{prog_type=BPF_PROG_TYPE_(\w+), insn_cnt=(\d+), .*\}, \d+\)\s+= (\d+)', line)
+    names = re.findall(r'\bprog_name="([^"]*)"', line)
+    if match and match[1] == kind and int(match[2]) > 0 and names == [function[:15]]:
+        return int(match[3])
+    return None
+
+
+def attach_request(line, ifindex):
+    """Identify the hook, program FD and route-netlink request identity."""
+    socket = re.match(r"send(?:to|msg)\((\d+),", line)
+    seq = re.findall(r"\bnlmsg_seq=(\d+)\b", line)
+    if not socket or len(seq) != 1 or not re.search(r" = [1-9]\d*$", line):
+        return None
+    if "nlmsg_type=RTM_SETLINK" in line:
+        hook, index_field, fd_field = "xdp", "ifi_index", "IFLA_XDP_FD"
+    elif "nlmsg_type=RTM_NEWTFILTER" in line:
+        parents = re.findall(r"\btcm_parent=(.+?), tcm_info=", line)
+        if len(parents) != 1:
+            return None
+        parent = parents[0]
+        clsact = re.search(r"\bTC_H_(?:CLSACT|INGRESS)\b|\b0xffff0000U?\b", parent, re.I)
+        if parent in ("0xfffffff2", "4294967282") or (
+                clsact and re.search(r"\bTC_H_MIN_INGRESS\b|\b0xfff2U?\b", parent, re.I)):
+            hook = "ingress"
+        elif parent in ("0xfffffff3", "4294967283") or (
+                clsact and re.search(r"\bTC_H_MIN_EGRESS\b|\b0xfff3U?\b", parent, re.I)):
+            hook = "egress"
+        else:
+            return None
+        index_field, fd_field = "tcm_ifindex", "TCA_BPF_FD"
+    else:
+        return None
+    indices = re.findall(rf'\b{index_field}=(\d+|if_nametoindex\("llb0"\))(?=[,}}])', line)
+    fds = re.findall(rf'\bnla_type=(?:NLA_F_NESTED\|)?{fd_field}\}}, (\d+)\b', line)
+    if indices in ([str(ifindex)], ['if_nametoindex("llb0")']) and len(fds) == 1:
+        return hook, int(fds[0]), (int(socket[1]), seq[0])
+    return None
+
+
+def attach_ack(line):
+    socket = re.match(r"recvmsg\((\d+),", line)
+    seq = re.search(r"\bnlmsg_type=NLMSG_ERROR\b[^}]*\bnlmsg_seq=(\d+)\b[^}]*\}, \{error=0(?:[,}])", line)
+    if socket and seq and re.search(r", 0\)\s+= [1-9]\d*$", line):
+        return int(socket[1]), seq[1]
+    return None
+
+
+def attach_program_id(line):
+    # The admission-only send observer queries BPF_OBJ_GET_INFO_BY_FD and
+    # writes this receipt from the same thread before sending the request.
+    record = re.fullmatch(
+        r'write\(2, "QLB_ATTACH_ID (\d+) (\d+) (\d+) ([1-9]\d*)\\n", (\d+)\)\s+= (\d+)', line)
+    if record:
+        socket, seq, fd, prog_id, size, written = record.groups()
+        expected = len(f"QLB_ATTACH_ID {socket} {seq} {fd} {prog_id}\n")
+        if int(size) == int(written) == expected:
+            return (int(socket), seq), int(fd), int(prog_id)
+    return None
+
+
+def check_loads(capture, egress):
+    snapshot = capture / "attachments.json"
+    require(snapshot.is_file(), f"{capture.name}: missing kernel hook readback")
+    rows = json.loads(snapshot.read_text())
+    require(isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict)
+            and all(isinstance(rows[0].get(key), list) and all(isinstance(row, dict) for row in rows[0][key])
+                    for key in ("xdp", "tc")), f"{capture.name}: bad kernel hook readback")
+    xdp, tc = rows[0]["xdp"], rows[0]["tc"]
+    wanted = ("xdp", "ingress", "egress") if egress else ("xdp", "ingress")
+    require(len(xdp) == 1 and len(tc) == len(wanted) - 1
+            and {str(row.get("kind")) for row in tc} == {f"clsact/{hook}" for hook in wanted[1:]},
+            f"{capture.name}: unexpected XDP/TC hooks")
+    attachments = {"xdp": xdp[0], **{row["kind"].split("/")[1]: row for row in tc}}
+    ifindex = xdp[0].get("ifindex")
+    ids = [row.get("id") for row in attachments.values()]
+    require(type(ifindex) is int and ifindex > 0 and all(row.get("devname") == "llb0"
+            and row.get("ifindex") == ifindex for row in attachments.values())
+            and all(type(value) is int and value > 0 for value in ids)
+            and len(ids) == len(set(ids)), f"{capture.name}: invalid hook program or interface identity")
+    proven = {hook: [] for hook in ADMISSION_HOOKS}
+    for path in sorted(capture.glob("trace.*")):
+        obj = None
+        loaded = {}
+        pending = {}
+        identity = None
+        for line in path.read_text().splitlines():
+            marker = attach_program_id(line)
+            if marker:
+                require(identity is None, f"{capture.name}: ambiguous attach program identity")
+                identity = marker
+            opened = re.match(r'open(?:at)?\(.*?"([^"]+\.o)"', line)
+            if opened:
+                obj = None
+                if opened[1].startswith("/opt/loxilb/") and re.search(r" = \d+$", line):
+                    obj = opened[1].removeprefix("/opt/loxilb/")
+            closed = re.match(r"close\((\d+)\)\s+= 0$", line)
+            if closed:
+                fd = int(closed[1])
+                loaded.pop(fd, None)
+                pending = {key: value for key, value in pending.items() if key[0] != fd}
+                if identity and fd in (identity[0][0], identity[1]):
+                    identity = None
+            if obj and line.startswith("bpf(BPF_PROG_LOAD,"):
+                for hook, (expected_obj, kind, function) in ADMISSION_HOOKS.items():
+                    if obj == expected_obj:
+                        fd = datapath_load(line, kind, function)
+                        if fd is not None:
+                            loaded[fd] = hook
+            request = attach_request(line, ifindex)
+            if request:
+                hook, fd, key = request
+                require(key not in pending, f"{capture.name}: ambiguous netlink request")
+                bound_id = identity[2] if identity and identity[:2] == (key, fd) else None
+                pending[key] = (hook, fd, loaded.get(fd), bound_id)
+            if line.startswith(("sendto(", "sendmsg(")):
+                identity = None
+            ack = attach_ack(line)
+            if ack in pending:
+                hook, fd, source, bound_id = pending.pop(ack)
+                proven[hook].append((path.name, fd, source, bound_id))
+    require(all(len(proven[hook]) == 1 and proven[hook][0][2] == hook for hook in wanted)
+            and (egress or not proven["egress"]),
+            f"{capture.name}: no successful kernel load attributed to each expected object and hook")
+    result = {}
+    for hook in wanted:
+        trace, fd, _, bound_id = proven[hook][0]
+        require(bound_id is not None, f"{capture.name}: {hook} missing attach FD-to-program-ID evidence")
+        require(bound_id == attachments[hook]["id"], f"{capture.name}: {hook} attach and readback program IDs differ")
+        result[hook] = {"trace": trace, "fd": fd, "id": bound_id}
+    return result
+
+
 def admission(evidence):
     compiler = {flavor: compiler_evidence(evidence / f"{flavor}-compiler", enabled)
                 for flavor, enabled in (("default", True), ("compile-off", False))}
@@ -83,20 +259,17 @@ def admission(evidence):
                 f"{name}: missing expected selector admission result")
         if not active:
             require(before == after == cases[1][2], f"{name}: the original stale pin ID changed")
-        objects = re.findall(rf"^OBJECT {name} (\S+) ([0-9a-f]{{64}}) (\d+)$", block, re.M)
-        require([obj for obj, _, _ in objects] == list(OBJECTS), f"{name}: missing object identities")
+        # Accept the old record's identity for historical replay only. Its
+        # optional marker count cannot substitute for the per-object BTF.
+        objects = re.findall(rf"^OBJECT {name} (\S+) ([0-9a-f]{{64}})(?: \d+)?$", block, re.M)
+        require([obj for obj, _ in objects] == list(OBJECTS), f"{name}: missing object identities")
         build = compiler["default" if active else "compile-off"]
-        for obj, digest, maps in objects:
+        capture = evidence / "runtime" / name
+        for obj, digest in objects:
             require(digest == build[obj]["sha256"], f"{name}: compiler artifact and admission object hash mismatch for {obj}")
-            require(int(maps) == int(active), f"{name}: {obj} BTF does not prove its CID build")
-            traces = [line.removeprefix(f"LOAD {name} {obj} ") for line in block.splitlines()
-                      if line.startswith(f"LOAD {name} {obj} ")]
-            if obj == OBJECTS[2] and name.endswith("_off"):
-                continue  # Egress attachment is disabled and asserted by the existing Go test.
-            require(len(traces) == 2 and f'/opt/loxilb/{obj}"' in traces[0]
-                    and "BPF_PROG_LOAD" in traces[1] and re.search(r" = [0-9]+$", traces[1]),
-                    f"{name}: no successful kernel load correlated to {obj}")
-        result[name] = dict(pin=int(after), objects=dict((obj, digest) for obj, digest, _ in objects))
+            function = next(function for expected, _, function in ADMISSION_HOOKS.values() if expected == obj)
+            check_btf(capture / f"{obj}.{digest}.btf", active, function)
+        result[name] = dict(pin=int(after), objects=dict(objects), hooks=check_loads(capture, name.endswith("_on")))
     require(result[names[0]]["objects"] == result[names[1]]["objects"], "default object identity drift")
     require(result[names[2]]["objects"] == result[names[3]]["objects"], "compile-off object identity drift")
     require(all(result[names[0]]["objects"][obj] != result[names[2]]["objects"][obj] for obj in OBJECTS),

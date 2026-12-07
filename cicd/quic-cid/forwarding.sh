@@ -15,7 +15,7 @@ cp "$image_dir"/{id,revision,gitlinks} "$evidence/"
 bin=
 if [[ $check == rebinding ]]; then
     bin="$RUNNER_TEMP/quic-cid-http3"
-    (cd "$here" && go build -mod=readonly -o "$bin" .)
+    (cd "$here" && go build -mod=readonly -o "$bin" http3.go)
     go version -m "$bin" | tee "$evidence/sdk.txt"
     awk '$1=="dep" && $2=="github.com/quic-go/quic-go" && $3=="v0.53.0" {found=1} END {exit !found}' "$evidence/sdk.txt"
 fi

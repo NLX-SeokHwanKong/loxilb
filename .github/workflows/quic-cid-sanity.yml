@@ -1,0 +1,102 @@
+name: QUIC-CID-Sanity-CI
+
+on:
+  pull_request:
+    branches: [v1/quic-cid-core]
+    paths: &quic-cid-paths
+      - 'loxilb-ebpf'
+      - 'loxilb-ebpf/**'
+      - '.gitmodules'
+      - '.dockerignore'
+      - 'Dockerfile*'
+      - 'Makefile'
+      - 'go.mod'
+      - 'go.sum'
+      - 'main.go'
+      - 'api/**'
+      - 'common/**'
+      - 'options/**'
+      - 'pkg/**'
+      - 'tools/**'
+      - 'cicd/quic-cid/**'
+      - '.github/workflows/quic-cid-sanity.yml'
+  push:
+    branches: [v1/quic-cid-core]
+    paths: *quic-cid-paths
+
+permissions:
+  contents: read
+
+jobs:
+  admission:
+    name: CID parsing and selector admission
+    runs-on: ubuntu-22.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Build the product image and run parser and admission checks
+        run: bash cicd/quic-cid/admission.sh "$RUNNER_TEMP/quic-cid-image" "$RUNNER_TEMP/quic-cid-admission"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: quic-cid-product-image
+          path: ${{ runner.temp }}/quic-cid-image
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: quic-cid-admission-evidence
+          path: ${{ runner.temp }}/quic-cid-admission
+          if-no-files-found: warn
+
+  steering:
+    name: SID steering and hash fallback
+    needs: admission
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: quic-cid-product-image
+          path: ${{ runner.temp }}/quic-cid-image
+      - name: Check steering and paired fallback
+        run: bash cicd/quic-cid/forwarding.sh steering "$RUNNER_TEMP/quic-cid-image" "$RUNNER_TEMP/quic-cid-steering"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: quic-cid-steering-evidence
+          path: ${{ runner.temp }}/quic-cid-steering
+          if-no-files-found: warn
+
+  rebinding:
+    name: FullNAT HTTP/3 source-port rebinding
+    needs: admission
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.x'
+          cache-dependency-path: cicd/quic-cid/go.sum
+      - uses: actions/download-artifact@v4
+        with:
+          name: quic-cid-product-image
+          path: ${{ runner.temp }}/quic-cid-image
+      - name: Check full HTTP/3 response across rebinding
+        run: bash cicd/quic-cid/forwarding.sh rebinding "$RUNNER_TEMP/quic-cid-image" "$RUNNER_TEMP/quic-cid-rebinding"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: quic-cid-rebinding-evidence
+          path: ${{ runner.temp }}/quic-cid-rebinding
+          if-no-files-found: warn

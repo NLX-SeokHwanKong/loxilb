@@ -1,0 +1,260 @@
+"""Fail closed when a QUIC-CID check is missing evidence or violates an assertion."""
+
+import hashlib
+import ipaddress
+import json
+from pathlib import Path
+import re
+from subprocess import SubprocessError
+import sys
+
+OBJECTS = ("llb_xdp_main.o", "llb_ebpf_main.o", "llb_ebpf_emain.o")
+COUNTERS = ("routed", "unroutable", "miss")
+CLIENT = "198.18.251.2"
+VIP = "198.18.251.1"
+A, B = "198.18.252.2", "198.18.253.2"
+TARGET = 17666
+UDP_PORT, HTTP3_PORT = 17444, 17445
+HTTP3_BODY = b"qlb-v1-http3-123" * 1024 * 128
+HTTP3_BYTES = len(HTTP3_BODY)
+HTTP3_HASH = hashlib.sha256(HTTP3_BODY).hexdigest()
+
+
+class EvidenceError(ValueError):
+    pass
+
+
+def require(condition, finding):
+    if not condition:
+        raise EvidenceError(finding)
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def compiler_evidence(directory, enabled):
+    records = {}
+    for obj in OBJECTS:
+        path = directory / f"{obj}.argv"
+        require(path.is_file(), f"{directory.name}: missing actual compiler command for {obj}")
+        raw = path.read_bytes()
+        require(raw.endswith(b"\0"), f"{obj}: incomplete compiler artifact")
+        flavor, digest, compiler, *argv = raw[:-1].decode().split("\0")
+        require(flavor == ("1" if enabled else "0") and re.fullmatch(r"[0-9a-f]{64}", digest),
+                f"{obj}: compiler artifact has wrong flavor or missing object hash")
+        require(re.fullmatch(r"clang(?:-\d+)?", Path(compiler).name) and "-c" in argv
+                and [(key, value) for key, value in zip(argv, argv[1:]) if key == "-target"] == [("-target", "bpf")]
+                and [Path(value).name for key, value in zip(argv, argv[1:]) if key == "-o"] == [obj],
+                f"{obj}: compiler argv does not establish its BPF output")
+        flags = []
+        for index, arg in enumerate(argv):
+            if not arg.startswith(("-D", "-U")):
+                continue
+            definition = arg[2:] or (argv[index + 1] if index + 1 < len(argv) else "")
+            macro, sep, value = definition.partition("=")
+            if macro == "HAVE_DP_QUIC_CID":
+                flags.append((arg[1], value if sep else "1"))
+        require(flags == ([("D", "1")] if enabled else []), f"{obj}: incorrect effective CID compiler flag")
+        records[obj] = {"sha256": digest, "argv": [compiler, *argv]}
+    return records
+
+
+def admission(evidence):
+    compiler = {flavor: compiler_evidence(evidence / f"{flavor}-compiler", enabled)
+                for flavor, enabled in (("default", True), ("compile-off", False))}
+    log = (evidence / "admission.log").read_text()
+    require(log.splitlines().count("PARSER_OK") == 1, "C parser test did not finish")
+    cases = re.findall(r"^CASE (\S+) (\S+) (\d+)$", log, re.M)
+    names = [f"{flavor}_egress_{egress}" for flavor in ("default", "compile_off") for egress in ("on", "off")]
+    require([case[0] for case in cases] == names, "missing, duplicate or out-of-order R1 admission case")
+    result = {}
+    for index, (name, before, after) in enumerate(cases):
+        begin = log.index(f"OBJECT {name} ")
+        end = log.index(f"CASE {name} ", begin)
+        block = log[begin:end]
+        require("--- PASS: TestQuicCIDAdmission " in block and "--- SKIP:" not in block,
+                f"{name}: admission test did not pass")
+        require(f"{name}: quic_cid_stats pin opened and read after startup" in block,
+                f"{name}: no live stale/active pin read proof")
+        active = index < 2
+        expected = "rc=0 err=<nil>" if active else "datapath built without the selector"
+        require(any(expected in line for line in block.splitlines() if "selector-7 admission" in line),
+                f"{name}: missing expected selector admission result")
+        if not active:
+            require(before == after == cases[1][2], f"{name}: the original stale pin ID changed")
+        objects = re.findall(rf"^OBJECT {name} (\S+) ([0-9a-f]{{64}}) (\d+)$", block, re.M)
+        require([obj for obj, _, _ in objects] == list(OBJECTS), f"{name}: missing object identities")
+        build = compiler["default" if active else "compile-off"]
+        for obj, digest, maps in objects:
+            require(digest == build[obj]["sha256"], f"{name}: compiler artifact and admission object hash mismatch for {obj}")
+            require(int(maps) == int(active), f"{name}: {obj} BTF does not prove its CID build")
+            traces = [line.removeprefix(f"LOAD {name} {obj} ") for line in block.splitlines()
+                      if line.startswith(f"LOAD {name} {obj} ")]
+            if obj == OBJECTS[2] and name.endswith("_off"):
+                continue  # Egress attachment is disabled and asserted by the existing Go test.
+            require(len(traces) == 2 and f'/opt/loxilb/{obj}"' in traces[0]
+                    and "BPF_PROG_LOAD" in traces[1] and re.search(r" = [0-9]+$", traces[1]),
+                    f"{name}: no successful kernel load correlated to {obj}")
+        result[name] = dict(pin=int(after), objects=dict((obj, digest) for obj, digest, _ in objects))
+    require(result[names[0]]["objects"] == result[names[1]]["objects"], "default object identity drift")
+    require(result[names[2]]["objects"] == result[names[3]]["objects"], "compile-off object identity drift")
+    require(all(result[names[0]]["objects"][obj] != result[names[2]]["objects"][obj] for obj in OBJECTS),
+            "a compile-off object is identical to the default object")
+    return {"parser": "PASS", "cases": result, "compiler_evidence": compiler}
+
+
+def one(events, name):
+    hits = [row for row in events if row["event"] == name]
+    require(len(hits) == 1, f"expected one {name}, observed {len(hits)}")
+    return hits[0]
+
+
+def cid_bytes(value, sid):
+    cid = bytes.fromhex(value)
+    return len(cid) == 9 and cid[0] >> 5 == 3 and cid[1:5] == ipaddress.IPv4Address(sid).packed
+
+
+def packets(events):
+    require(len(events) >= 2 and events[0]["event"] == "ready" and events[-1]["event"] == "stopped"
+            and events[-1].get("dropped") == 0, "packet observer coverage missing or dropped packets")
+    require(all(row["event"] == "packet" for row in events[1:-1]), "malformed packet observations")
+    return events[1:-1]
+
+
+def steering_exchange(arm, expected_selector, expected_backend=None):
+    require(arm["selector"] == expected_selector and arm["ct_fresh"] is True,
+            "selector or fresh conntrack evidence missing")
+    request = bytes.fromhex(arm["payload"])
+    backend = arm["client_reply"]["backend"]
+    expected = backend.encode() + b"|" + request
+    peer = arm["client_reply"]["peer"]
+    require(backend in (A, B) and peer == [VIP, UDP_PORT]
+            and bytes.fromhex(arm["client_reply"]["payload"]) == expected, "complete VIP reply missing")
+    require(expected_backend is None or backend == expected_backend, f"wrong answering backend: {backend}")
+    receipts = [(where, row) for where, logs in arm["backends"].items() for row in logs
+                if row["event"] == "receipt" and row["payload"] == arm["payload"]]
+    require(set(arm["backends"]) == {A, B} and len(receipts) == 1
+            and receipts[0][0] == backend, "expected one matching receipt on the selected backend only")
+    front = packets(arm["wire"]["front"])
+    require(any((row["src"], row["sport"], row["dst"], row["dport"], row["sha256"])
+                == (CLIENT, arm["source_port"], VIP, UDP_PORT, sha(request)) for row in front)
+            and any((row["src"], row["sport"], row["dst"], row["dport"], row["sha256"])
+                    == (VIP, UDP_PORT, CLIENT, arm["source_port"], sha(expected)) for row in front),
+            "missing matching request or reply at the LB front")
+    for where in (A, B):
+        seen = packets(arm["wire"][where])
+        ingress = [row for row in seen if row["dst"] == where and row["dport"] == TARGET
+                   and row["sha256"] == sha(request)]
+        require(len(ingress) == int(where == backend), f"missing or unexpected wire delivery at {where}")
+    return backend
+
+
+def steering(pairs):
+    expected = {"active": (1, 0, 0), "bad-cr": (0, 1, 0), "unknown-sid": (0, 0, 1)}
+    require(set(pairs) == set(expected), "missing steering or fallback comparison")
+    output = {}
+    for case, (routed, unroutable, miss) in expected.items():
+        plain, cid = pairs[case]["hash"], pairs[case]["cid"]
+        require(all(plain[field] == cid[field] for field in ("slots", "payload", "source_port")),
+                f"{case}: tuple, packet or ordered slots changed")
+        payload = bytes.fromhex(cid["payload"])
+        require(len(payload) >= 10 and payload[0] & 0xc0 == 0x40, f"{case}: missing short-header probe")
+        sid = str(ipaddress.IPv4Address(payload[2:6]))
+        want_cr, want_sid = {"active": (3, B), "bad-cr": (4, B), "unknown-sid": (3, "198.18.254.2")}[case]
+        require((payload[1] >> 5, sid) == (want_cr, want_sid), f"{case}: probe CR or SID does not match the case")
+        control = steering_exchange(plain, 1, A if case == "active" else None)
+        selected = steering_exchange(cid, 7, B if case == "active" else control)
+        before, after = cid["before"], cid["after"]
+        require(before.keys() == after.keys() == set(COUNTERS), f"{case}: missing per-rule counter evidence")
+        delta = tuple(after[name] - before[name] for name in COUNTERS)
+        require(delta == (routed, unroutable, miss), f"{case}: unexpected CID counter delta {delta}")
+        output[case] = dict(control=control, selected=selected, delta=delta)
+    return output
+
+
+def rebinding(data):
+    events = data["client"]
+    dial = one(events, "dial")
+    one(events, "connection-start")
+    handshake = one(events, "handshake")
+    head, switch, result = (one(events, name) for name in ("headers", "switching", "result"))
+    connection = dial["connection"]
+    require(dial["sdk"] == "v0.53.0" and handshake["alpn"] == "h3"
+            and all(row["connection"] == connection for row in (handshake, head, switch, result)),
+            "HTTP/3 connection identity changed")
+    require(not any(row["event"] in ("redial", "replacement-handshake") for row in events),
+            "replacement connection observed")
+    old, new = switch["old"], switch["new"]
+    old_ip, old_port = old.rsplit(":", 1)
+    new_ip, new_port = new.rsplit(":", 1)
+    require(old_ip == new_ip == CLIENT and old_port != new_port and result["old"] == head["old"] == old
+            and result["new"] == new and 0 < switch["before"] == result["before"] < HTTP3_BYTES
+            and result["after"] == HTTP3_BYTES - result["before"], "source-port-only switch during response unproved")
+    backend = head["backend"]
+    require(head["status"] == result["status"] == 200 and result["protocol"] == "HTTP/3.0"
+            and result["backend"] == backend and result["bytes"] == HTTP3_BYTES
+            and result["sha256"] == HTTP3_HASH, "incomplete or mismatched HTTP/3 response")
+    require(set(data["servers"]) == {A, B} and backend in (A, B), "missing independent server logs")
+    for address, rows in data["servers"].items():
+        ready = one(rows, "ready")
+        require(ready["sdk"] == "v0.53.0" and ready["cr"] == 3 and ready["length"] == 9
+                and ready["sid"] == ipaddress.IPv4Address(address).packed.hex(), "wrong server SDK or CID generator")
+        emitted = {row["cid"] for row in rows if row["event"] == "issued-cid"}
+        announcements = [row for row in rows if row["event"] in ("server-initial-cid", "server-new-cid")]
+        require(all(cid_bytes(cid, address) for cid in emitted)
+                and all(row["cid"] in emitted and row["backend"] == address for row in announcements),
+                "server issued a CID without its expected CR/SID")
+        request = [row for row in rows if row.get("path") == "/" + connection]
+        if address == backend:
+            start, end = one(request, "start"), one(request, "complete")
+            original_issued = [row for row in announcements if row["connection"] == start["connection"]]
+            require(start["backend"] == end["backend"] == backend and start["connection"] == end["connection"]
+                    and bool(start["connection"]) and end["bytes"] == HTTP3_BYTES
+                    and len({row["cid"] for row in original_issued if row["event"] == "server-initial-cid"}) == 1
+                    and any(row["event"] == "server-new-cid" for row in original_issued),
+                    "original backend completion or connection-scoped CID evidence missing")
+        else:
+            require(not request, "matching request also observed on the other backend")
+    sent = one(events, "socket-write-new")
+    order = [events.index(row) for row in (dial, handshake, head, switch, sent, result)]
+    require(order == sorted(order) and any(
+        row["event"] == "socket-read-new" and row["local"] == new
+        for row in events[events.index(switch)+1:events.index(result)]),
+        "missing ordered rebinding observations during the original response")
+    require(sent["local"] == new and cid_bytes(sent["cid"], backend),
+            "new socket send with expected CID missing")
+    for label in ("client", "front"):
+        first = next((row for row in packets(data["wire"][label])
+                      if (row["src"], row["sport"], row["dst"], row["dport"])
+                      == (CLIENT, int(new_port), VIP, HTTP3_PORT) and row.get("cid")), None)
+        require(first is not None and first["sha256"] == sent["sha256"] and first["cid"] == sent["cid"],
+                f"missing or mismatched first new-tuple short-header packet at {label}")
+    require(any(row["dst"] == backend and row["dport"] == TARGET
+                and row["sha256"] == sent["sha256"] and row.get("cid") == sent["cid"]
+                for row in packets(data["wire"][backend])), "new-port packet did not reach original backend")
+    require(any(row["cid"] == sent["cid"] and row["time_ns"] <= sent["time_ns"] for row in original_issued),
+            "full rebinding CID was not issued by the original backend on the tested connection before this send")
+    other = B if backend == A else A
+    require(not any(row["sha256"] == sent["sha256"] for row in packets(data["wire"][other])),
+            "new-tuple packet reached other backend")
+    return {"backend": backend, "old": old, "new": new, "bytes": HTTP3_BYTES, "sha256": HTTP3_HASH,
+            "client_sdk": "quic-go v0.53.0", "server_sdk": "quic-go v0.53.0", "cr": 3, "sid": backend, "rebinding_cid": sent["cid"]}
+
+
+def report(path, verify):
+    try:
+        result = {"verdict": "PASS", "evidence": verify()}
+    except (ValueError, KeyError, TypeError, OSError, SubprocessError) as exc:
+        result = {"verdict": "NOT PASS", "finding": str(exc)}
+    path.write_text(json.dumps(result, indent=2) + "\n")
+    print(result["verdict"], result.get("finding", "all required evidence present"))
+    return int(result["verdict"] != "PASS")
+
+
+if __name__ == "__main__":
+    check, directory = sys.argv[1:]
+    evidence = Path(directory)
+    if check != "admission":
+        raise SystemExit("expected admission check")
+    raise SystemExit(report(evidence / "verdict.json", lambda: admission(evidence)))

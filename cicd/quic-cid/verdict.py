@@ -1,10 +1,12 @@
 """Fail closed when a QUIC-CID check is missing evidence or violates an assertion."""
 
+import codecs
 import hashlib
 import ipaddress
 import json
 from pathlib import Path
 import re
+import struct
 from subprocess import SubprocessError
 import sys
 
@@ -14,6 +16,17 @@ ADMISSION_HOOKS = {
     "ingress": (OBJECTS[1], "SCHED_CLS", "tc_packet_func_fast"),
     "egress": (OBJECTS[2], "SCHED_CLS", "tc_packet_func_fast"),
 }
+ATTACH_MESSAGE_TYPES = {"RTM_SETLINK": 19, "RTM_NEWTFILTER": 44}
+REQUEST_FLAGS = {"NLM_F_REQUEST": 1, "NLM_F_ACK": 4, "NLM_F_ECHO": 8,
+                 "NLM_F_REPLACE": 0x100, "NLM_F_EXCL": 0x200,
+                 "NLM_F_CREATE": 0x400, "NLM_F_APPEND": 0x800}
+TRACE_STRING = r'"((?:[^"\\]|\\.)*)"'
+NETLINK_REQUEST_ACK = REQUEST_FLAGS["NLM_F_REQUEST"] | REQUEST_FLAGS["NLM_F_ACK"]
+TCA_BPF_FD = 6
+NLA_TYPE_MASK = 0x3fff
+# A successful, capped ACK in the preserved amd64 trace contains a
+# little-endian nlmsghdr, the error value, and the echoed request header.
+RAW_ACK = struct.Struct("<IHHIIiIHHII")
 COUNTERS = ("routed", "unroutable", "miss")
 CLIENT = "198.18.251.2"
 VIP = "198.18.251.1"
@@ -111,15 +124,61 @@ def datapath_load(line, kind, function):
     return None
 
 
-def attach_request(line, ifindex):
-    """Identify the hook, program FD and route-netlink request identity."""
-    socket = re.match(r"send(?:to|msg)\((\d+),", line)
-    seq = re.findall(r"\bnlmsg_seq=(\d+)\b", line)
-    if not socket or len(seq) != 1 or not re.search(r" = [1-9]\d*$", line):
+def trace_bytes(escaped):
+    """Decode a complete strace byte string and reject unsupported escapes."""
+    if not re.fullmatch(r'''(?:[\x20-\x21\x23-\x5b\x5d-\x7e]|\\(?:[abfnrtv"\\]|x[0-9a-fA-F]{2}|[0-3][0-7]{2}|[0-7]{1,2}(?![0-7])))*''',
+                        escaped):
         return None
-    if "nlmsg_type=RTM_SETLINK" in line:
+    return codecs.escape_decode(escaped.encode("ascii"))[0]
+
+
+def raw_tc_fd(line):
+    options = re.findall(r'\{nla_len=(\d+), nla_type=NLA_F_NESTED\|TCA_OPTIONS\}, '
+                         + TRACE_STRING + r'(?=[,\]])', line)
+    if len(options) != 1:
+        return None
+    length, escaped = options[0]
+    data = trace_bytes(escaped)
+    if data is None or len(data) + 4 != int(length):
+        return None
+    fds = []
+    while data:
+        if len(data) < 4:
+            return None
+        size, kind = struct.unpack_from("<HH", data)
+        aligned = (size + 3) & ~3
+        if size < 4 or aligned > len(data):
+            return None
+        if kind & NLA_TYPE_MASK == TCA_BPF_FD:
+            if kind != TCA_BPF_FD or size != 8:
+                return None
+            fds.append(struct.unpack_from("<i", data, 4)[0])
+        data = data[aligned:]
+    return fds[0] if len(fds) == 1 and fds[0] >= 0 else None
+
+
+def request_flags(text):
+    flags = text.split("|")
+    if len(set(flags)) != len(flags) or not all(flag in REQUEST_FLAGS for flag in flags):
+        return None
+    return sum(REQUEST_FLAGS[flag] for flag in flags)
+
+
+def attach_request(line, ifindex):
+    """Identify the hook, program FD and header expected in the ACK."""
+    socket = re.match(r"send(?:to|msg)\((\d+),", line)
+    headers = re.findall(r"\{nlmsg_len=(\d+), nlmsg_type=(RTM_SETLINK|RTM_NEWTFILTER), "
+                         r"nlmsg_flags=([^,]+), nlmsg_seq=(\d+), nlmsg_pid=(\d+)\}", line)
+    sent = re.search(r" = ([1-9]\d*)$", line)
+    if not socket or len(headers) != 1 or not sent:
+        return None
+    length, message, flag_text, seq, pid = headers[0]
+    flags = request_flags(flag_text)
+    if flags is None or flags & NETLINK_REQUEST_ACK != NETLINK_REQUEST_ACK or sent[1] != length:
+        return None
+    if message == "RTM_SETLINK":
         hook, index_field, fd_field = "xdp", "ifi_index", "IFLA_XDP_FD"
-    elif "nlmsg_type=RTM_NEWTFILTER" in line:
+    else:
         parents = re.findall(r"\btcm_parent=(.+?), tcm_info=", line)
         if len(parents) != 1:
             return None
@@ -134,21 +193,60 @@ def attach_request(line, ifindex):
         else:
             return None
         index_field, fd_field = "tcm_ifindex", "TCA_BPF_FD"
-    else:
-        return None
     indices = re.findall(rf'\b{index_field}=(\d+|if_nametoindex\("llb0"\))(?=[,}}])', line)
+    if indices not in ([str(ifindex)], ['if_nametoindex("llb0")']):
+        return None
     fds = re.findall(rf'\bnla_type=(?:NLA_F_NESTED\|)?{fd_field}\}}, (\d+)\b', line)
-    if indices in ([str(ifindex)], ['if_nametoindex("llb0")']) and len(fds) == 1:
-        return hook, int(fds[0]), (int(socket[1]), seq[0])
-    return None
+    if message == "RTM_NEWTFILTER" and re.search(r'\bTCA_OPTIONS\}, "', line):
+        fd = raw_tc_fd(line) if not fds else None
+    else:
+        fd = int(fds[0]) if len(fds) == 1 else None
+    if fd is None:
+        return None
+    return hook, fd, (int(socket[1]), seq), (int(length), ATTACH_MESSAGE_TYPES[message], flags, int(seq), int(pid))
 
 
 def attach_ack(line):
     socket = re.match(r"recvmsg\((\d+),", line)
-    seq = re.search(r"\bnlmsg_type=NLMSG_ERROR\b[^}]*\bnlmsg_seq=(\d+)\b[^}]*\}, \{error=0(?:[,}])", line)
-    if socket and seq and re.search(r", 0\)\s+= [1-9]\d*$", line):
-        return int(socket[1]), seq[1]
-    return None
+    received = re.search(r", 0\)\s+= ([1-9]\d*)$", line)
+    if not socket or not received or int(received[1]) < RAW_ACK.size:
+        return None
+    if 'iov_base="' in line:
+        iovec = re.search(r'msg_iov=\[\{iov_base=' + TRACE_STRING
+                          + r', iov_len=(\d+)\}\], msg_iovlen=1, [^}]*\bmsg_flags=0\}', line)
+        if not iovec or int(received[1]) != RAW_ACK.size or int(iovec[2]) < RAW_ACK.size:
+            return None
+        data = trace_bytes(iovec[1])
+        if data is None or len(data) != RAW_ACK.size:
+            return None
+        length, kind, _, seq, _, error, *request = RAW_ACK.unpack(data)
+        if length != len(data) or kind != 2 or error != 0 or request[3] != seq:  # NLMSG_ERROR with error 0.
+            return None
+        return (int(socket[1]), str(seq)), tuple(request)
+
+    if re.search(r"\bmsg_flags=[^,}]*\bMSG_(?:C)?TRUNC\b", line):
+        return None
+    decoded = re.findall(r"\{nlmsg_len=(\d+), nlmsg_type=NLMSG_ERROR\b[^}]*\bnlmsg_seq=(\d+)\b[^}]*\}, "
+                         r"\{error=0, msg=\{([^{}]+)\}\}", line)
+    if len(decoded) != 1:
+        return None
+    length, seq, body = decoded[0]
+    if not RAW_ACK.size <= int(length) <= int(received[1]):
+        return None
+    # The echoed header describes the original request and has its own length.
+    entries = re.findall(r"\b(nlmsg_\w+)=([^, }]+)", body)
+    fields = dict(entries)
+    if "nlmsg_len" not in fields or "..." in body or len(entries) != len(fields):
+        return None
+    parsers = (("nlmsg_len", int), ("nlmsg_type", ATTACH_MESSAGE_TYPES.get), ("nlmsg_flags", request_flags),
+               ("nlmsg_seq", int), ("nlmsg_pid", int))
+    try:
+        request = tuple(parse(fields[key]) if key in fields else None for key, parse in parsers)
+    except ValueError:
+        return None
+    if any(value is None and key in fields for (key, _), value in zip(parsers, request)):
+        return None
+    return (int(socket[1]), seq), request
 
 
 def attach_program_id(line):
@@ -214,25 +312,27 @@ def check_loads(capture, egress):
                             loaded[fd] = hook
             request = attach_request(line, ifindex)
             if request:
-                hook, fd, key = request
+                hook, fd, key, header = request
                 require(key not in pending, f"{capture.name}: ambiguous netlink request")
                 bound_id = identity[2] if identity and identity[:2] == (key, fd) else None
-                pending[key] = (hook, fd, loaded.get(fd), bound_id)
+                pending[key] = (hook, fd, loaded.get(fd), bound_id, header)
             if line.startswith(("sendto(", "sendmsg(")):
                 identity = None
             ack = attach_ack(line)
-            if ack in pending:
-                hook, fd, source, bound_id = pending.pop(ack)
-                proven[hook].append((path.name, fd, source, bound_id))
+            if ack and ack[0] in pending:
+                hook, fd, source, bound_id, header = pending.pop(ack[0])
+                if all(observed is None or observed == expected for observed, expected in zip(ack[1], header)):
+                    proven[hook].append((path.name, fd, source, bound_id, ack[0]))
     require(all(len(proven[hook]) == 1 and proven[hook][0][2] == hook for hook in wanted)
             and (egress or not proven["egress"]),
             f"{capture.name}: no successful kernel load attributed to each expected object and hook")
     result = {}
     for hook in wanted:
-        trace, fd, _, bound_id = proven[hook][0]
+        trace, fd, _, bound_id, (socket, seq) = proven[hook][0]
         require(bound_id is not None, f"{capture.name}: {hook} missing attach FD-to-program-ID evidence")
         require(bound_id == attachments[hook]["id"], f"{capture.name}: {hook} attach and readback program IDs differ")
-        result[hook] = {"trace": trace, "fd": fd, "id": bound_id}
+        result[hook] = {"trace": trace, "fd": fd, "id": bound_id, "socket": socket, "seq": int(seq),
+                        "object": ADMISSION_HOOKS[hook][0], "ifindex": ifindex}
     return result
 
 

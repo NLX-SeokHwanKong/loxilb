@@ -1,5 +1,7 @@
 """Offline regressions for the three local-review findings."""
 
+from contextlib import nullcontext
+from copy import deepcopy
 import os
 from pathlib import Path
 import socket
@@ -7,10 +9,12 @@ import struct
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from admission_dockerfile import check_build_stage, generate, instructions
-from test_verdict import set_rebinding_cid, synthetic_admission, synthetic_http3
-from verdict import A, B, OBJECTS, EvidenceError, admission, cid_bytes, rebinding, sha
+from forwarding import check_fresh, run_steering, udp_arm
+from test_verdict import make_arm, set_rebinding_cid, synthetic_admission, synthetic_http3
+from verdict import A, B, CLIENT, OBJECTS, TARGET, UDP_PORT, VIP, EvidenceError, admission, cid_bytes, rebinding, sha
 from wire import udp
 
 HARNESS = Path(__file__).resolve().parent
@@ -35,7 +39,8 @@ class ReviewFixes(unittest.TestCase):
             with self.subTest(flavor=flavor):
                 generated = generate(pinned, flavor)
                 check_build_stage(generated, flavor)
-                self.assertIn(("ENV", f"QUIC_CID={flavor}"), list(instructions(generated)))
+                flags = [arg for op, arg in instructions(generated) if op == "ENV" and arg.startswith("QUIC_CID=")]
+                self.assertEqual(flags, [] if flavor else ["QUIC_CID=0"])
                 self.assertEqual("go test -c -o /opt/loxilb/loxinet-quic.test" in generated, flavor == 0)
         self.assertEqual((ROOT / "Dockerfile").read_text(), pinned)
 
@@ -48,6 +53,12 @@ class ReviewFixes(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "before the product compilation"):
                     check_build_stage(misplaced, 0)
 
+    def test_default_recipe_rejects_forced_quic_cid(self):
+        recipe = generate((ROOT / "Dockerfile").read_text(), 1)
+        forced = recipe.replace("ENV QUIC_CID_RECEIPT_FLAVOR=1", "ENV QUIC_CID=1\nENV QUIC_CID_RECEIPT_FLAVOR=1")
+        with self.assertRaisesRegex(ValueError, "default recipe must leave QUIC_CID unset"):
+            check_build_stage(forced, 1)
+
     def test_real_wrapper_path_with_a_synthetic_compiler_preserves_argv_and_hash(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -59,7 +70,7 @@ class ReviewFixes(unittest.TestCase):
             output = root / OBJECTS[0]
             directory = root / "receipts"
             argv = ["-target", "bpf", "-DHAVE_DP_QUIC_CID=1", "-c", "-o", str(output), "test source.c"]
-            env = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "QUIC_CID": "1",
+            env = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "QUIC_CID_RECEIPT_FLAVOR": "1",
                    "QUIC_CID_EVIDENCE": str(directory), "QUIC_CID_REAL_CLANG": str(compiler)}
             subprocess.run(["bash", HARNESS / "capture-compiler.sh", *argv], env=env, check=True)
             receipt = (directory / f"{output.name}.argv").read_bytes().split(b"\0")
@@ -106,9 +117,36 @@ class ReviewFixes(unittest.TestCase):
                             receipt.write_bytes(data)
                         else:
                             flag, digest, args = receipt.read_bytes().split(b"\0", 2)
-                            receipt.write_bytes(b"\0".join((flag, b"0" * len(digest), args)))
+                            wrong = b"0" * len(digest)
+                            receipt.write_bytes(b"\0".join((flag, wrong, args)))
+                            version = receipt.with_suffix(".version")
+                            version.write_bytes(version.read_bytes().replace(digest, wrong))
                         with self.assertRaisesRegex(EvidenceError, reason):
                             admission(evidence)
+
+    def test_compiler_version_receipt_required_and_bound_for_each_object(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            evidence = Path(tmp)
+            synthetic_admission(evidence)
+            for flavor in ("default", "compile-off"):
+                for obj in OBJECTS:
+                    receipt = evidence / f"{flavor}-compiler" / f"{obj}.version"
+                    saved = receipt.read_text()
+                    compiler, digest, _ = saved.splitlines()
+                    for label, changed, finding in (
+                            ("missing", None, "missing compiler version receipt"),
+                            ("no version", f"{compiler}\n{digest}\n \n", "incomplete or contradictory"),
+                            ("wrong path", saved.replace("/usr/bin/clang", "/usr/bin/clang-14"), "incomplete or contradictory"),
+                            ("wrong hash", saved.replace(digest, "object_sha256=" + "0" * 64),
+                             "incomplete or contradictory")):
+                        with self.subTest(flavor=flavor, obj=obj, flaw=label):
+                            if changed is None:
+                                receipt.unlink()
+                            else:
+                                receipt.write_text(changed)
+                            with self.assertRaisesRegex(EvidenceError, finding):
+                                admission(evidence)
+                            receipt.write_text(saved)
 
     def test_exact_initial_and_replacement_cids_pass(self):
         for event in ("server-initial-cid", "server-new-cid"):
@@ -159,6 +197,91 @@ class ReviewFixes(unittest.TestCase):
         frame = ethernet + ipv4 + struct.pack("!HHHH", 44002, 17445, 8 + len(payload), 0) + payload
         observed = udp(frame, observe_cid=True)
         self.assertEqual((observed["cid"], observed["sha256"]), (cid, sha(payload)))
+
+
+class ForwardingPrerequisites(unittest.TestCase):
+    slots = [(ip, False, VIP, TARGET, 1, 0) for ip in (A, B)]
+    # Key from run 47805992360, steering/active-hash/44002-pre-ct.json.
+    # B:17666 -> VIP:44001, stored in the native bpftool IPv4/port representation.
+    reverse_only = {"formatted": {"key": {
+        "daddr": [33231558, 0, 0, 0], "saddr": [50139846, 0, 0, 0], "sport": 581, "dport": 57771,
+        "zone": 1, "l4proto": 17, "v6": 0, "ident": 0, "type": 0}}}
+
+    def test_fullnat_freshness_uses_forward_and_effective_reply_keys(self):
+        with self.assertRaisesRegex(EvidenceError, f"already in private CT: .+{B}"):
+            check_fresh([self.reverse_only], 44001, UDP_PORT, self.slots)
+        check_fresh([self.reverse_only], 44002, UDP_PORT, self.slots)
+        forward = deepcopy(self.reverse_only)
+        forward["formatted"]["key"].update(saddr=[int.from_bytes(socket.inet_aton(CLIENT), "little"), 0, 0, 0],
+                                           sport=socket.htons(44001), dport=socket.htons(UDP_PORT))
+        with self.assertRaisesRegex(EvidenceError, "already in private CT"):
+            check_fresh([forward], 44001, UDP_PORT, self.slots)
+
+    @patch("forwarding.steering_exchange", return_value=B)
+    @patch("forwarding.run", return_value="{}")
+    @patch("forwarding.Fixture")
+    def test_presend_reverse_only_blocks_and_unrelated_row_allows(self, setup, send, score):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            fixture = self.fake_fixture(setup, out, [self.reverse_only])
+            with self.assertRaisesRegex(EvidenceError, "already in private CT"):
+                udp_arm(out / "stale", "synthetic-image", 1, b"probe", (44001,))
+            self.assertTrue((out / "stale/44001-pre-ct.json").is_file())
+            fixture.observe.assert_not_called()
+            send.assert_not_called()
+            score.assert_not_called()
+            arm = udp_arm(out / "fresh", "synthetic-image", 1, b"probe", (44002,))
+            self.assertEqual(arm["source_port"], 44002)
+            send.assert_called_once()
+            score.assert_called_once()
+
+    @patch("forwarding.steering_exchange", return_value=B)
+    @patch("forwarding.run", return_value="{}")
+    @patch("forwarding.Fixture")
+    def test_unavailable_required_hash_backend_stops_after_16_distinct_sends(self, setup, send, score):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            self.fake_fixture(setup, out, [])
+            with self.assertRaisesRegex(EvidenceError, "active-hash: insufficient evidence"):
+                run_steering(out, "synthetic-image")
+            self.assertEqual([call.args[-4] for call in send.call_args_list], list(range(44001, 44017)))
+            self.assertEqual(score.call_count, 16)
+            setup.assert_called_once()
+            self.assertFalse((out / "active-cid").exists())
+
+    def test_runner_pairs_each_qualified_hash_tuple_with_one_cid_send(self):
+        actions = []
+
+        def paired(out, image, selector, payload, ports, expected_backend=None):
+            ports = list(ports)
+            case = out.name.rsplit("-", 1)[0]
+            backend, delta = {
+                "active": (B, (1, 0, 0)), "bad-cr": (A, (0, 1, 0)),
+                "unknown-sid-a": (A, (0, 0, 1)), "unknown-sid-b": (B, (0, 0, 1)),
+            }[case]
+            actions.append((case, selector, payload, ports, expected_backend))
+            return make_arm(payload, expected_backend or backend, selector, delta, ports[0])
+
+        with tempfile.TemporaryDirectory() as tmp, patch("forwarding.udp_arm", side_effect=paired):
+            result = run_steering(Path(tmp), "synthetic-image")
+        self.assertEqual(len(actions), 8)
+        self.assertEqual([row[4] for row in actions[::2]], [A, A, A, B])
+        for control, cid in zip(actions[::2], actions[1::2]):
+            self.assertEqual((control[0], control[2], [control[3][0]]), (cid[0], cid[2], cid[3]))
+        self.assertNotIn(actions[4][3][0], actions[6][3])
+        self.assertEqual([row["selected"] for row in result.values()], [B, A, A, B])
+
+    def fake_fixture(self, setup, out, ct):
+        """Recording fixture with no container, traffic, or kernel operations."""
+        fixture = setup.return_value
+        fixture.program.return_value = self.slots
+        fixture.read_map.return_value = ct
+        fixture.pids = {"client": 5}
+        empty = out / "empty.jsonl"
+        empty.touch()
+        fixture.servers.return_value = {ip: empty for ip in (A, B)}
+        fixture.observe.return_value = nullcontext({})
+        return fixture
 
 
 if __name__ == "__main__":

@@ -131,12 +131,34 @@ class AdmissionEvidence(unittest.TestCase):
     def test_missing_or_unbound_identity_evidence_rejected(self):
         original = self.trace.read_text()
         receipt = next(row for row in original.splitlines() if "QLB_ATTACH_ID 5 100 10 " in row)
-        for changed in ("", receipt.replace("5 100 10", "5 101 10"),
-                        receipt.replace("5 100 10", "5 100 11"), receipt[:-2] + "1"):
+        for changed, finding in (
+                ("", "xdp missing attach FD-to-program-ID evidence"),
+                (receipt.replace("5 100 10", "5 101 10"), "xdp missing attach FD-to-program-ID evidence"),
+                (receipt.replace("5 100 10", "5 100 11"), "contradictory attach FD-to-program-ID query"),
+                (receipt[:-2] + "1", "xdp missing attach FD-to-program-ID evidence")):
             with self.subTest(receipt=changed):
                 self.trace.write_text(original.replace(receipt, changed, 1))
-                with self.assertRaisesRegex(EvidenceError, "xdp missing attach FD-to-program-ID evidence"):
+                with self.assertRaisesRegex(EvidenceError, finding):
                     admission(self.evidence)
+
+    def test_attach_marker_requires_matching_successful_same_thread_query(self):
+        raw = self.trace.read_text()
+        query = next(row for row in raw.splitlines() if row.startswith("bpf(BPF_OBJ_GET_INFO_BY_FD,"))
+        for label, changed, finding in (
+                ("missing query", "", "missing or contradictory"),
+                ("wrong FD", query.replace("bpf_fd=10", "bpf_fd=20"), "missing or contradictory"),
+                ("wrong ID", query.replace("id=4010", "id=9010"), "missing or contradictory"),
+                ("failed query", query.replace(" = 0", " = -1 EINVAL (Invalid argument)"), "missing or contradictory"),
+                ("wrong type", query.replace("BPF_PROG_TYPE_XDP", "BPF_PROG_TYPE_SCHED_CLS"), "wrong type")):
+            with self.subTest(label=label):
+                self.assertNotEqual(query, changed)
+                self.trace.write_text(raw.replace(query + "\n", changed + "\n" if changed else "", 1))
+                with self.assertRaisesRegex(EvidenceError, finding):
+                    admission(self.evidence)
+        (self.on / "trace.1001").write_text(query + "\n")
+        self.trace.write_text(raw.replace(query + "\n", "", 1))
+        with self.assertRaisesRegex(EvidenceError, "missing or contradictory"):
+            admission(self.evidence)
 
 
 if __name__ == "__main__":

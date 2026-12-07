@@ -1,7 +1,9 @@
 """Dry-run the CI recipe through the exact pinned recursive Makefiles.
 
 QUIC_CID_EBPF_REPO can identify an existing local object store if the submodule
-is uninitialized. The tests never fetch sources or start Docker.
+is uninitialized. The tests never fetch sources or start Docker. Extraction
+requires tarfile.extractall(filter="data"), provided by Python 3.12+ and
+some security-backported versions.
 """
 import io
 import os
@@ -14,9 +16,10 @@ import tarfile
 import tempfile
 import unittest
 
-from admission_dockerfile import PRODUCT_MAKE, WRAPPER, check_build_stage, generate, instructions
+from admission_dockerfile import PRODUCT_MAKE, RECEIPT_FLAVOR, WRAPPER, check_build_stage, generate, instructions
 from test_review_fixes import HARNESS, ROOT
-from verdict import OBJECTS, compiler_evidence, sha
+from test_verdict import synthetic_admission
+from verdict import OBJECTS, EvidenceError, admission, compiler_evidence, sha
 
 
 def git(*args, cwd=ROOT):
@@ -35,18 +38,20 @@ def recipe_make(recipe):
 
 def recipe_env(recipe):
     return dict(args.split("=", 1) for op, args in instructions(recipe)
-                if op == "ENV" and args.startswith(("CLANG=", "QUIC_CID=", "QUIC_CID_EVIDENCE=")))
+                if op == "ENV" and args.startswith(("CLANG=", "QUIC_CID=", "QUIC_CID_EVIDENCE=", f"{RECEIPT_FLAVOR}=")))
 
 
 def previous_recipe(fixed):
     prefix = f'QUIC_CID_REAL_CLANG="$({WRAPPER} --resolve-product-clang)" && export QUIC_CID_REAL_CLANG && '
     return (fixed.replace(prefix, "").replace(f" CLANG={WRAPPER}", "")
-            .replace("ENV QUIC_CID=", f"ENV CLANG={WRAPPER}\nENV QUIC_CID=", 1))
+            .replace(f"ENV {RECEIPT_FLAVOR}=", f"ENV CLANG={WRAPPER}\nENV {RECEIPT_FLAVOR}=", 1))
 
 
 class CompilerPropagation(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        if not hasattr(tarfile, "data_filter"):
+            raise RuntimeError('Python tarfile.extractall(filter="data") support is required')
         cls.product = git("show", "HEAD:Dockerfile").decode()
         cls.product_make = git("show", "HEAD:Makefile")
         cls.pin = git("rev-parse", "HEAD:loxilb-ebpf").decode().strip()
@@ -105,7 +110,7 @@ done
         shutil.copy2(HARNESS / "capture-compiler.sh", wrapper)
         wrapper.chmod(0o755)
         env = {key: value for key, value in os.environ.items()
-               if key not in ("MAKEFLAGS", "MAKEOVERRIDES", "MFLAGS", "GNUMAKEFLAGS", "CLANG")}
+               if key not in ("MAKEFLAGS", "MAKEOVERRIDES", "MFLAGS", "GNUMAKEFLAGS", "CLANG", "QUIC_CID")}
         env.update(PATH=f"{tools}:{os.environ['PATH']}", QLB_REAL_MAKE=self.make,
                    QLB_FIXTURE_SHELL=str(tools / "fixture-sh"), QLB_MAKE_COMPILER=str(base / "compiler"),
                    arch="amd64", USE_DOCKER_BUILDX_ARM64="false", VERSION="")
@@ -142,8 +147,8 @@ done
                     recipe = generate(self.product, flavor)
                     for arch in ("amd64", "arm64"):
                         with self.subTest(driver=driver, flavor=flavor, arch=arch):
-                            stock, _, _, stock_trace = self.dry_run(
-                                root, tools, {**env, "QUIC_CID": str(flavor)}, self.product, arch)
+                            stock_env = env if flavor else {**env, "QUIC_CID": "0"}
+                            stock, _, _, stock_trace = self.dry_run(root, tools, stock_env, self.product, arch)
                             legacy, selected, _, legacy_trace = self.dry_run(
                                 root, tools, env, previous_recipe(recipe), arch)
                             self.assertEqual(legacy, stock)
@@ -163,8 +168,9 @@ done
                                 subprocess.run(fixed[obj], cwd=scratch,
                                                env={**child_env, "QUIC_CID_REAL_CLANG": compiler}, check=True)
                                 version = (evidence / f"{obj}.version").read_text()
-                                self.assertEqual(version, f"compiler={compiler}\nobject_sha256="
-                                    f"{sha(f'SIMULATED {driver} object\n'.encode())}\nSIMULATED {driver} version\n")
+                                digest = sha(f"SIMULATED {driver} object\n".encode())
+                                self.assertEqual(version, f"compiler={compiler}\nobject_sha256={digest}\n"
+                                                 f"SIMULATED {driver} version\n")
                                 rows.setdefault((flavor, obj), {})[driver] = Path(compiler).name
                             receipt = compiler_evidence(evidence, bool(flavor))
                             self.assertEqual(set(receipt), set(OBJECTS))
@@ -180,6 +186,32 @@ done
         for (flavor, obj), drivers in rows.items():
             print(f"{flavor}\t{obj}\tplain driver\twrapper\t{drivers['clang-14']}\t{drivers['clang']}\t"
                   f"{'1' if flavor else 'absent'}")
+
+    def test_admission_detects_opt_out_product_default_without_overriding_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root, tools, env = self.fixture(base, preferred=True)
+            common = root / "loxilb-ebpf/common/common.mk"
+            original = common.read_text()
+            self.assertEqual(original.count("QUIC_CID ?= 1"), 1)
+            common.write_text(original.replace("QUIC_CID ?= 1", "QUIC_CID ?= 0"))
+            recipe = generate(self.product, 1)
+            forced = recipe.replace(f"ENV {RECEIPT_FLAVOR}=", f"ENV QUIC_CID=1\nENV {RECEIPT_FLAVOR}=", 1)
+            evidence = base / "synthetic-admission"
+            evidence.mkdir()
+            synthetic_admission(evidence)
+            for variant in (forced, recipe):
+                commands, compiler, child_env, _ = self.dry_run(root, tools, env, variant)
+                child_env.update(QUIC_CID_REAL_CLANG=compiler, QUIC_CID_EVIDENCE=str(evidence / "default-compiler"))
+                for argv in commands.values():
+                    subprocess.run(argv, cwd=root, env=child_env, check=True)
+                if variant == forced:
+                    self.assertEqual(set(compiler_evidence(evidence / "default-compiler", True)), set(OBJECTS))
+                else:
+                    for argv in commands.values():
+                        self.assertNotIn("-DHAVE_DP_QUIC_CID=1", argv)
+                    with self.assertRaisesRegex(EvidenceError, "incorrect effective CID compiler flag"):
+                        admission(evidence)
 
     def test_environment_only_generated_recipe_is_rejected(self):
         for flavor in (1, 0):

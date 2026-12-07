@@ -12,7 +12,7 @@ import sys
 import time
 from uuid import uuid4
 
-from verdict import (A, B, CLIENT, COUNTERS, HTTP3_PORT, TARGET, UDP_PORT, VIP,
+from verdict import (A, B, CLIENT, COUNTERS, HTTP3_PORT, STEERING_PROBES, TARGET, UDP_PORT, VIP,
                      EvidenceError, rebinding, report, require, steering, steering_exchange)
 
 HERE = Path(__file__).resolve().parent
@@ -94,14 +94,16 @@ def slots_of(raw, port):
     return matches[0]
 
 
-def check_fresh(raw, source, port):
+def check_fresh(raw, source, port, slots):
+    keys = {(CLIENT, source, VIP, port)}
+    keys.update((backend, target, nat_source, source)
+                for backend, inactive, nat_source, target, _, _ in slots if not inactive)
     for row in raw:
         key = row["formatted"]["key"]
         if key["v6"] or key["l4proto"] != 17:
             continue
         address = (ipv4(key["saddr"]), socket.ntohs(key["sport"]), ipv4(key["daddr"]), socket.ntohs(key["dport"]))
-        require(address not in ((CLIENT, source, VIP, port), (VIP, port, CLIENT, source)),
-                "test tuple is already in private CT")
+        require(address not in keys, f"test forward or FullNAT reply tuple is already in private CT: {address}")
 
 
 class Fixture:
@@ -266,7 +268,7 @@ class Fixture:
                 require(all(proc.wait(timeout=4) == 0 for proc in procs), "packet observer exited with error")
 
 
-def udp_arm(out, image, name, selector, payload, source_ports):
+def udp_arm(out, image, selector, payload, source_ports, expected_backend=None):
     out.mkdir()
     with ExitStack() as stack:
         fixture = Fixture(stack, image, out)
@@ -276,7 +278,7 @@ def udp_arm(out, image, name, selector, payload, source_ports):
             offsets = {ip: len(json_lines(path)) for ip, path in servers.items()}
             raw = fixture.read_map("ct_map")
             save(out / f"{source}-pre-ct.json", raw)
-            check_fresh(raw, source, UDP_PORT)
+            check_fresh(raw, source, UDP_PORT, slots)
             before = fixture.statistics(f"{source}-before") if selector == 7 else {}
             with fixture.observe(str(source), UDP_PORT) as wire:
                 raw_reply = run(*net(fixture.pids["client"]), *TOOL, "exchange",
@@ -290,19 +292,21 @@ def udp_arm(out, image, name, selector, payload, source_ports):
             # Retain attempts separately. Qualification retries only with a distinct source tuple.
             save(out / f"{source}-exchange.json", arm)
             pick = steering_exchange(arm, selector)
-            if name != "active" or selector != 1 or pick == A:
+            if expected_backend is None or pick == expected_backend:
                 return arm
-        raise EvidenceError("bounded hash calibration did not find an A tuple")
+        raise EvidenceError(f"{out.name}: insufficient evidence, bounded hash calibration "
+                            f"did not select {expected_backend}")
 
 
 def run_steering(out, image):
     pairs = {}
-    for case, cr, sid in (("active", 3, B), ("bad-cr", 4, B), ("unknown-sid", 3, "198.18.254.2")):
+    for case, (cr, sid, hash_backend, _, _) in STEERING_PROBES.items():
         payload = (bytes([0x41, cr << 5 | 8]) + ipaddress.IPv4Address(sid).packed +
                    b"\x01\x02\x03\x04" + case.encode())
-        ports = range(44001, 44017) if case == "active" else (44001,)
-        plain = udp_arm(out / f"{case}-hash", image, case, 1, payload, ports)
-        cid = udp_arm(out / f"{case}-cid", image, case, 7, payload, (plain["source_port"],))
+        excluded = {pairs["unknown-sid-a"]["hash"]["source_port"]} if case == "unknown-sid-b" else set()
+        ports = (port for port in range(44001, 44017) if port not in excluded)
+        plain = udp_arm(out / f"{case}-hash", image, 1, payload, ports, hash_backend)
+        cid = udp_arm(out / f"{case}-cid", image, 7, payload, (plain["source_port"],))
         pairs[case] = {"hash": plain, "cid": cid}
     save(out / "pairs.json", pairs)
     return steering(pairs)

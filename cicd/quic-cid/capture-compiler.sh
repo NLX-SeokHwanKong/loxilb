@@ -39,7 +39,9 @@ receipt=$(mktemp -d "$directory/.receipt.XXXXXXXX")
 trap 'rm -rf -- "$receipt"' EXIT
 object=${output##*/}
 # NUL delimiters preserve exact argument boundaries and whitespace.
-printf '%s\0' "${QUIC_CID:?explicit QUIC_CID build flavor is required}" "${digest%% *}" "$compiler" "$@" > "$receipt/argv"
+# This label identifies the receipt set. The compiler argv proves the effective flag.
+printf '%s\0' "${QUIC_CID_RECEIPT_FLAVOR:?compiler receipt flavor is required}" "${digest%% *}" \
+    "$compiler" "$@" > "$receipt/argv"
 printf 'compiler=%s\nobject_sha256=%s\n%s\n' "$compiler" "${digest%% *}" "$version" > "$receipt/version"
 mv -- "$receipt/version" "$directory/$object.version"
 mv -- "$receipt/argv" "$directory/$object.argv"

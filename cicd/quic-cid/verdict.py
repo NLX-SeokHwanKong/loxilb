@@ -31,6 +31,13 @@ COUNTERS = ("routed", "unroutable", "miss")
 CLIENT = "198.18.251.2"
 VIP = "198.18.251.1"
 A, B = "198.18.252.2", "198.18.253.2"
+# CR, SID, required plain-hash backend, required selector-7 backend, counter delta.
+STEERING_PROBES = {
+    "active": (3, B, A, B, (1, 0, 0)),
+    "bad-cr": (4, B, A, A, (0, 1, 0)),
+    "unknown-sid-a": (3, "198.18.254.2", A, A, (0, 0, 1)),
+    "unknown-sid-b": (3, "198.18.254.2", B, B, (0, 0, 1)),
+}
 TARGET = 17666
 UDP_PORT, HTTP3_PORT = 17444, 17445
 HTTP3_BODY = b"qlb-v1-http3-123" * 1024 * 128
@@ -74,6 +81,12 @@ def compiler_evidence(directory, enabled):
             if macro == "HAVE_DP_QUIC_CID":
                 flags.append((arg[1], value if sep else "1"))
         require(flags == ([("D", "1")] if enabled else []), f"{obj}: incorrect effective CID compiler flag")
+        version_path = directory / f"{obj}.version"
+        require(version_path.is_file(), f"{directory.name}: missing compiler version receipt for {obj}")
+        version = version_path.read_text().splitlines()
+        require(version[:2] == [f"compiler={compiler}", f"object_sha256={digest}"]
+                and any(line.strip() for line in version[2:]),
+                f"{obj}: incomplete or contradictory compiler version receipt")
         records[obj] = {"sha256": digest, "argv": [compiler, *argv]}
     return records
 
@@ -249,6 +262,16 @@ def attach_ack(line):
     return (int(socket[1]), seq), request
 
 
+def attach_info(line):
+    result = re.fullmatch(
+        r"bpf\(BPF_OBJ_GET_INFO_BY_FD, \{info=\{bpf_fd=(\d+), info_len=\d+(?: => \d+)?, "
+        r"info=\{type=BPF_PROG_TYPE_(\w+), id=([1-9]\d*)(?:, .*)?\}\}\}, \d+\)\s+= 0", line)
+    if result:
+        fd, kind, prog_id = result.groups()
+        return int(fd), kind, int(prog_id)
+    return None
+
+
 def attach_program_id(line):
     # The admission-only send observer queries BPF_OBJ_GET_INFO_BY_FD and
     # writes this receipt from the same thread before sending the request.
@@ -287,11 +310,21 @@ def check_loads(capture, egress):
         loaded = {}
         pending = {}
         identity = None
+        previous = ""
         for line in path.read_text().splitlines():
             marker = attach_program_id(line)
             if marker:
                 require(identity is None, f"{capture.name}: ambiguous attach program identity")
+                key, fd, prog_id = marker
+                info = attach_info(previous)
+                require(info and (info[0], info[2]) == (fd, prog_id),
+                        f"{capture.name}: missing or contradictory attach FD-to-program-ID query")
+                source = loaded.get(fd)
+                require(source, f"{capture.name}: no successful kernel load for attach program query")
+                require(info[1] == ADMISSION_HOOKS[source][1],
+                        f"{capture.name}: {source} attach program query has wrong type")
                 identity = marker
+            previous = line
             opened = re.match(r'open(?:at)?\(.*?"([^"]+\.o)"', line)
             if opened:
                 obj = None
@@ -424,24 +457,24 @@ def steering_exchange(arm, expected_selector, expected_backend=None):
 
 
 def steering(pairs):
-    expected = {"active": (1, 0, 0), "bad-cr": (0, 1, 0), "unknown-sid": (0, 0, 1)}
-    require(set(pairs) == set(expected), "missing steering or fallback comparison")
+    require(set(pairs) == set(STEERING_PROBES), "missing steering or fallback comparison")
+    require(pairs["unknown-sid-a"]["hash"]["source_port"] != pairs["unknown-sid-b"]["hash"]["source_port"],
+            "unknown-SID controls must use distinct source tuples")
     output = {}
-    for case, (routed, unroutable, miss) in expected.items():
+    for case, (want_cr, want_sid, hash_backend, cid_backend, expected_delta) in STEERING_PROBES.items():
         plain, cid = pairs[case]["hash"], pairs[case]["cid"]
         require(all(plain[field] == cid[field] for field in ("slots", "payload", "source_port")),
                 f"{case}: tuple, packet or ordered slots changed")
         payload = bytes.fromhex(cid["payload"])
         require(len(payload) >= 10 and payload[0] & 0xc0 == 0x40, f"{case}: missing short-header probe")
         sid = str(ipaddress.IPv4Address(payload[2:6]))
-        want_cr, want_sid = {"active": (3, B), "bad-cr": (4, B), "unknown-sid": (3, "198.18.254.2")}[case]
         require((payload[1] >> 5, sid) == (want_cr, want_sid), f"{case}: probe CR or SID does not match the case")
-        control = steering_exchange(plain, 1, A if case == "active" else None)
-        selected = steering_exchange(cid, 7, B if case == "active" else control)
+        control = steering_exchange(plain, 1, hash_backend)
+        selected = steering_exchange(cid, 7, cid_backend)
         before, after = cid["before"], cid["after"]
         require(before.keys() == after.keys() == set(COUNTERS), f"{case}: missing per-rule counter evidence")
         delta = tuple(after[name] - before[name] for name in COUNTERS)
-        require(delta == (routed, unroutable, miss), f"{case}: unexpected CID counter delta {delta}")
+        require(delta == expected_delta, f"{case}: unexpected CID counter delta {delta}")
         output[case] = dict(control=control, selected=selected, delta=delta)
     return output
 

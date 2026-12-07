@@ -8,6 +8,7 @@ PRODUCT_MAKE = 'make VERSION="$VERSION"'
 RECEIPTS = "/usr/share/loxilb/quic-cid-compiler"
 BUILD_RECEIPTS = "/var/tmp/quic-cid-compiler"
 WRAPPER = "/usr/local/bin/quic-cid-clang"
+RECEIPT_FLAVOR = "QUIC_CID_RECEIPT_FLAVOR"
 PRODUCT_OPS = {"ARG", "COPY", "ENTRYPOINT", "ENV", "EXPOSE", "FROM", "LABEL", "RUN"}
 
 
@@ -37,11 +38,20 @@ def check_build_stage(recipe, quic_cid):
     stages = [index for index, (op, _) in enumerate(parsed) if op == "FROM"]
     if len(stages) != 2 or parsed[stages[0]][1].lower().split()[-2:] != ["as", "build"]:
         raise ValueError("expected the pinned build stage and final product stage")
-    flag = [(index, arg) for index, (op, arg) in enumerate(parsed) if op == "ENV" and arg.startswith("QUIC_CID=")]
     compiles = [(index, arg) for index, (op, arg) in enumerate(parsed) if op == "RUN" and PRODUCT_MAKE in arg]
-    if (len(flag) != 1 or flag[0][1] != f"QUIC_CID={quic_cid}" or len(compiles) != 1
-            or not stages[0] < flag[0][0] < compiles[0][0] < stages[1]):
-        raise ValueError("QUIC_CID must be set once in the build stage before the product compilation")
+    if len(compiles) != 1 or not stages[0] < compiles[0][0] < stages[1]:
+        raise ValueError("expected product compilation in the build stage")
+    env = [(index, arg) for index, (op, arg) in enumerate(parsed) if op == "ENV"]
+    flavor = [(index, arg) for index, arg in env if arg.startswith(f"{RECEIPT_FLAVOR}=")]
+    if (len(flavor) != 1 or flavor[0][1] != f"{RECEIPT_FLAVOR}={quic_cid}"
+            or not stages[0] < flavor[0][0] < compiles[0][0]):
+        raise ValueError("missing compiler receipt flavor in the build stage")
+    flag = [(index, arg) for index, arg in env if arg.startswith("QUIC_CID=")]
+    if quic_cid == 1 and flag:
+        raise ValueError("the default recipe must leave QUIC_CID unset")
+    if quic_cid == 0 and (len(flag) != 1 or flag[0][1] != "QUIC_CID=0"
+                         or not stages[0] < flag[0][0] < compiles[0][0]):
+        raise ValueError("compile-off must set QUIC_CID=0 before the product compilation")
     calls = re.findall(r'\bmake VERSION="\$VERSION"(?: CLANG=[^ ;]+)?', compiles[0][1])
     if calls != [f"{PRODUCT_MAKE} CLANG={WRAPPER}"] * 2:
         raise ValueError("both product Make invocations must pass CLANG on the command line")
@@ -63,8 +73,9 @@ def generate(product, quic_cid):
     # This RUN starts at an instruction boundary. The Install loxilb
     # comment later in the recipe is within the continued RUN.
     anchor = "RUN mkdir -p /opt/loxilb && "
+    compile_off = "ENV QUIC_CID=0\n" if quic_cid == 0 else ""
     replace_once(anchor, f"COPY --chmod=0755 --from=quic_cid_harness capture-compiler.sh {WRAPPER}\n"
-                         f"ENV QUIC_CID={quic_cid}\n"
+                         f"{compile_off}ENV {RECEIPT_FLAVOR}={quic_cid}\n"
                          f"ENV QUIC_CID_EVIDENCE={BUILD_RECEIPTS}\n\n{anchor}")
     resolve = f'QUIC_CID_REAL_CLANG="$({WRAPPER} --resolve-product-clang)" && export QUIC_CID_REAL_CLANG'
     replace_once("go get . && make clean && if ", f"go get . && make clean && {resolve} && if ")

@@ -21,15 +21,15 @@ def packet(src, sport, dst, dport, digest):
     return dict(event="packet", src=src, sport=sport, dst=dst, dport=dport, sha256=digest)
 
 
-def make_arm(payload, backend, selector, delta):
+def make_arm(payload, backend, selector, delta, source=44001):
     request = payload.hex()
     reply = backend.encode() + b"|" + payload
     per_ip = {ip: [{"event": "receipt", "payload": request}] if backend == ip else [] for ip in (A, B)}
-    wire = {"front": observation(packet(CLIENT, 44001, VIP, UDP_PORT, sha(payload)),
-                                 packet(VIP, UDP_PORT, CLIENT, 44001, sha(reply)))}
-    wire.update({ip: observation(packet(VIP, 44001, ip, TARGET, sha(payload))) if ip == backend else observation()
+    wire = {"front": observation(packet(CLIENT, source, VIP, UDP_PORT, sha(payload)),
+                                 packet(VIP, UDP_PORT, CLIENT, source, sha(reply)))}
+    wire.update({ip: observation(packet(VIP, source, ip, TARGET, sha(payload))) if ip == backend else observation()
                  for ip in (A, B)})
-    return dict(selector=selector, ct_fresh=True, payload=request, source_port=44001,
+    return dict(selector=selector, ct_fresh=True, payload=request, source_port=source,
                 slots=[(ip, False, VIP, TARGET, 1, 0) for ip in (A, B)], backends=per_ip,
                 client_reply={"backend": backend, "peer": [VIP, UDP_PORT], "payload": reply.hex()},
                 before=dict.fromkeys(COUNTERS, 0), after=dict(zip(COUNTERS, delta)), wire=wire)
@@ -37,12 +37,14 @@ def make_arm(payload, backend, selector, delta):
 
 def synthetic_steering():
     pairs = {}
-    for label, cr, sid, out, delta in (
-            ("active", 3, B, B, (1, 0, 0)),
-            ("bad-cr", 4, B, A, (0, 1, 0)),
-            ("unknown-sid", 3, "198.18.254.2", A, (0, 0, 1))):
+    for label, cr, sid, control, out, delta, source in (
+            ("active", 3, B, A, B, (1, 0, 0), 44001),
+            ("bad-cr", 4, B, A, A, (0, 1, 0), 44001),
+            ("unknown-sid-a", 3, "198.18.254.2", A, A, (0, 0, 1), 44001),
+            ("unknown-sid-b", 3, "198.18.254.2", B, B, (0, 0, 1), 44002)):
         payload = bytes([0x41, cr << 5 | 8]) + socket.inet_aton(sid) + b"\x01\x02\x03\x04nonce"
-        pairs[label] = {"hash": make_arm(payload, A, 1, (0, 0, 0)), "cid": make_arm(payload, out, 7, delta)}
+        pairs[label] = {"hash": make_arm(payload, control, 1, (0, 0, 0), source),
+                        "cid": make_arm(payload, out, 7, delta, source)}
     return pairs
 
 
@@ -115,6 +117,8 @@ def synthetic_attachment(hook, obj, fd, prog_id):
     return [
         f'openat(AT_FDCWD, "/opt/loxilb/{obj}", O_RDONLY) = 7',
         f'bpf(BPF_PROG_LOAD, {{prog_type=BPF_PROG_TYPE_{kind}, insn_cnt=44, prog_name="{name}"}}, 148) = {fd}',
+        f'bpf(BPF_OBJ_GET_INFO_BY_FD, {{info={{bpf_fd={fd}, info_len=216, '
+        f'info={{type=BPF_PROG_TYPE_{kind}, id={prog_id}}}}}}}, 128) = 0',
         f'write(2, "{marker}\\n", {count}) = {count}',
         f'sendto(5, [{{nlmsg_len=64, nlmsg_type={message}, 64, 0, NULL, 0) = 64',
         'recvmsg(5, {msg_iov=[{iov_base=[{nlmsg_len=36, nlmsg_type=NLMSG_ERROR, nlmsg_seq=100, nlmsg_pid=1},'
@@ -133,6 +137,9 @@ def synthetic_admission(evidence, *, missing=False, no_compile_proof=False, wron
             record = ["1" if active else "0", sha((obj + variant).encode()), "/usr/bin/clang",
                       "-target", "bpf", *flag, "-c", "-o", obj, obj[:-2] + ".c"]
             (artifacts / f"{obj}.argv").write_bytes("\0".join([*record, ""]).encode())
+            _, digest, compiler, *_ = record
+            (artifacts / f"{obj}.version").write_text(
+                f"compiler={compiler}\nobject_sha256={digest}\nsynthetic clang version\n")
     log = ["PARSER_OK"]
     for flavor in ("default", "compile_off"):
         active = flavor == "default"
@@ -200,13 +207,41 @@ class SyntheticVerdicts(unittest.TestCase):
         with self.assertRaisesRegex(EvidenceError, "wrong answering backend"):
             steering(evidence)
 
+    def test_fallback_rejects_fixed_backends_even_with_correct_counters(self):
+        for label, fixed, delta in (("bad-cr", B, (0, 1, 0)),
+                                    ("unknown-sid-a", B, (0, 0, 1)),
+                                    ("unknown-sid-b", A, (0, 0, 1))):
+            with self.subTest(label=label, fixed=fixed):
+                data = synthetic_steering()
+                good = data[label]["cid"]
+                data[label]["cid"] = make_arm(bytes.fromhex(good["payload"]), fixed, 7, delta, good["source_port"])
+                with self.assertRaisesRegex(EvidenceError, "wrong answering backend"):
+                    steering(data)
+
+    def test_bad_cr_needs_a_hash_control_even_if_b_matches_on_both_arms(self):
+        data = synthetic_steering()
+        payload = bytes.fromhex(data["bad-cr"]["hash"]["payload"])
+        data["bad-cr"] = {"hash": make_arm(payload, B, 1, (0, 0, 0)), "cid": make_arm(payload, B, 7, (0, 1, 0))}
+        with self.assertRaisesRegex(EvidenceError, "wrong answering backend"):
+            steering(data)
+
+    def test_unknown_sid_requires_both_controls_on_distinct_tuples(self):
+        data = synthetic_steering()
+        del data["unknown-sid-b"]
+        with self.assertRaisesRegex(EvidenceError, "missing steering or fallback"):
+            steering(data)
+        data = synthetic_steering()
+        data["unknown-sid-b"]["hash"]["source_port"] = data["unknown-sid-a"]["hash"]["source_port"]
+        with self.assertRaisesRegex(EvidenceError, "distinct source tuples"):
+            steering(data)
+
     def test_missing_wire_and_counters(self):
         data = synthetic_steering()
         data["active"]["cid"]["wire"][B] = observation()
         with self.assertRaisesRegex(EvidenceError, "wire delivery"):
             steering(data)
         data = synthetic_steering()
-        del data["unknown-sid"]["cid"]["after"]["miss"]
+        del data["unknown-sid-a"]["cid"]["after"]["miss"]
         with self.assertRaisesRegex(EvidenceError, "counter evidence"):
             steering(data)
 

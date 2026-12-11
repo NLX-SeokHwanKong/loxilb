@@ -1,0 +1,52 @@
+name: R1 release admission
+
+on:
+  workflow_call:
+    inputs:
+      source:
+        description: LoxiLB source ref
+        required: true
+        type: string
+    outputs:
+      loxilb:
+        value: ${{ jobs.admission.outputs.loxilb }}
+      ebpf:
+        value: ${{ jobs.admission.outputs.ebpf }}
+      gitlinks:
+        value: ${{ jobs.admission.outputs.gitlinks }}
+      receipt:
+        value: ${{ jobs.admission.outputs.receipt }}
+
+permissions:
+  contents: read
+
+jobs:
+  admission:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 50
+    outputs:
+      loxilb: ${{ steps.admission.outputs.loxilb }}
+      ebpf: ${{ steps.admission.outputs.ebpf }}
+      gitlinks: ${{ steps.admission.outputs.gitlinks }}
+      receipt: ${{ steps.admission.outputs.receipt }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: control
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source }}
+          path: source
+          submodules: recursive
+          persist-credentials: false
+      - name: Qualify the release source on native amd64
+        id: admission
+        working-directory: source
+        run: bash ../control/tools/ci/check-r1-admission.sh run "$RUNNER_TEMP/r1-image" "$RUNNER_TEMP/r1-evidence"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: r1-admission-evidence
+          path: ${{ runner.temp }}/r1-evidence
+          if-no-files-found: warn

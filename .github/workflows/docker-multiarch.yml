@@ -30,7 +30,7 @@ on:
         required: true
         default: 'latest'
       sourceTag:
-        description: 'Source git ref used inside Dockerfile builds; defaults to main unless overridden'
+        description: 'loxicmd ref used inside the Dockerfile; defaults to main or the image tag'
         required: false
         default: ''
 
@@ -44,6 +44,14 @@ env:
   RELEASE_VERSION: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.tagName != 'latest' && github.event.inputs.tagName || '' }}
 
 jobs:
+  r1:
+    if: github.repository == 'loxilb-io/loxilb' && github.event_name == 'workflow_dispatch' && inputs.tagName != 'latest'
+    uses: ./.github/workflows/r1-admission.yml
+    with:
+      # The workflow dispatch ref selects the LoxiLB tree. sourceTag selects
+      # loxicmd inside the Dockerfile and retains its existing meaning.
+      source: ${{ github.sha }}
+
   build-check-amd64:
     if: github.repository != 'loxilb-io/loxilb'
     runs-on: ubuntu-latest
@@ -80,7 +88,11 @@ jobs:
           .
 
   build-amd64:
-    if: github.repository == 'loxilb-io/loxilb'
+    needs: r1
+    if: |
+      !cancelled() && github.repository == 'loxilb-io/loxilb'
+      && ((github.event_name == 'workflow_dispatch' && inputs.tagName != 'latest' && needs.r1.result == 'success')
+          || ((github.event_name != 'workflow_dispatch' || inputs.tagName == 'latest') && needs.r1.result == 'skipped'))
     runs-on: ubuntu-latest
     name: build amd64 image
     permissions:
@@ -88,8 +100,34 @@ jobs:
       packages: write
     steps:
     - uses: actions/checkout@v4
+      if: env.RELEASE_VERSION == ''
       with:
         submodules: recursive
+
+    - uses: actions/checkout@v4
+      if: env.RELEASE_VERSION != ''
+      with:
+        path: control
+        persist-credentials: false
+
+    - uses: actions/checkout@v4
+      if: env.RELEASE_VERSION != ''
+      with:
+        ref: ${{ needs.r1.outputs.loxilb }}
+        path: source
+        submodules: recursive
+        persist-credentials: false
+
+    - name: Verify the approved build context before registry login
+      if: env.RELEASE_VERSION != ''
+      working-directory: source
+      env:
+        R1_GATE_RESULT: ${{ needs.r1.result }}
+        R1_LOXILB: ${{ needs.r1.outputs.loxilb }}
+        R1_EBPF: ${{ needs.r1.outputs.ebpf }}
+        R1_GITLINKS: ${{ needs.r1.outputs.gitlinks }}
+        R1_RECEIPT: ${{ needs.r1.outputs.receipt }}
+      run: bash ../control/tools/ci/check-r1-admission.sh verify-source
 
     - name: Login to GitHub Container Registry
       uses: docker/login-action@v3
@@ -109,7 +147,7 @@ jobs:
       id: build
       uses: docker/build-push-action@v6
       with:
-        context: .
+        context: ${{ env.RELEASE_VERSION != '' && 'source' || '.' }}
         platforms: linux/amd64
         build-args: |
           TAG=${{ env.BUILD_REF }}
@@ -135,7 +173,11 @@ jobs:
         retention-days: 1
 
   build-arm64:
-    if: github.repository == 'loxilb-io/loxilb'
+    needs: r1
+    if: |
+      !cancelled() && github.repository == 'loxilb-io/loxilb'
+      && ((github.event_name == 'workflow_dispatch' && inputs.tagName != 'latest' && needs.r1.result == 'success')
+          || ((github.event_name != 'workflow_dispatch' || inputs.tagName == 'latest') && needs.r1.result == 'skipped'))
     runs-on: ubuntu-24.04-arm
     name: build arm64 image
     permissions:
@@ -143,8 +185,34 @@ jobs:
       packages: write
     steps:
     - uses: actions/checkout@v4
+      if: env.RELEASE_VERSION == ''
       with:
         submodules: recursive
+
+    - uses: actions/checkout@v4
+      if: env.RELEASE_VERSION != ''
+      with:
+        path: control
+        persist-credentials: false
+
+    - uses: actions/checkout@v4
+      if: env.RELEASE_VERSION != ''
+      with:
+        ref: ${{ needs.r1.outputs.loxilb }}
+        path: source
+        submodules: recursive
+        persist-credentials: false
+
+    - name: Verify the approved build context before registry login
+      if: env.RELEASE_VERSION != ''
+      working-directory: source
+      env:
+        R1_GATE_RESULT: ${{ needs.r1.result }}
+        R1_LOXILB: ${{ needs.r1.outputs.loxilb }}
+        R1_EBPF: ${{ needs.r1.outputs.ebpf }}
+        R1_GITLINKS: ${{ needs.r1.outputs.gitlinks }}
+        R1_RECEIPT: ${{ needs.r1.outputs.receipt }}
+      run: bash ../control/tools/ci/check-r1-admission.sh verify-source
 
     - name: Login to GitHub Container Registry
       uses: docker/login-action@v3
@@ -161,7 +229,7 @@ jobs:
       id: build
       uses: docker/build-push-action@v6
       with:
-        context: .
+        context: ${{ env.RELEASE_VERSION != '' && 'source' || '.' }}
         platforms: linux/arm64
         build-args: |
           TAG=${{ env.BUILD_REF }}
@@ -186,14 +254,33 @@ jobs:
         retention-days: 1
 
   merge-manifest:
-    if: github.repository == 'loxilb-io/loxilb'
+    if: |
+      !cancelled() && github.repository == 'loxilb-io/loxilb'
+      && needs.build-amd64.result == 'success' && needs.build-arm64.result == 'success'
+      && ((github.event_name == 'workflow_dispatch' && inputs.tagName != 'latest' && needs.r1.result == 'success')
+          || ((github.event_name != 'workflow_dispatch' || inputs.tagName == 'latest') && needs.r1.result == 'skipped'))
     runs-on: ubuntu-latest
     name: merge multi-arch manifest
-    needs: [build-amd64, build-arm64]
+    needs: [r1, build-amd64, build-arm64]
     permissions:
       contents: read
       packages: write
     steps:
+    - uses: actions/checkout@v4
+      if: env.RELEASE_VERSION != ''
+      with:
+        persist-credentials: false
+
+    - name: Verify admission before publishing the manifest
+      if: env.RELEASE_VERSION != ''
+      env:
+        R1_GATE_RESULT: ${{ needs.r1.result }}
+        R1_LOXILB: ${{ needs.r1.outputs.loxilb }}
+        R1_EBPF: ${{ needs.r1.outputs.ebpf }}
+        R1_GITLINKS: ${{ needs.r1.outputs.gitlinks }}
+        R1_RECEIPT: ${{ needs.r1.outputs.receipt }}
+      run: bash tools/ci/check-r1-admission.sh check
+
     - name: Login to GitHub Container Registry
       uses: docker/login-action@v3
       with:

@@ -1,0 +1,62 @@
+name: R1 arm64 build without publishing
+
+on:
+  push:
+    branches: [codex/r1-arm64-no-publish]
+
+permissions:
+  contents: read
+
+jobs:
+  arm64:
+    if: github.repository == 'NLX-SeokHwanKong/loxilb'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 50
+    env:
+      LOXILB_COMMIT: 953a0a5c56cf411f844613e9ede8001890c3739f
+      EBPF_COMMIT: 9859313e2156c1385640a0413ec9f454edbadd70
+      LIBBPF_COMMIT: 48989015ea68c342437e7fabca2eb524e77e67be
+      LOXICMD_COMMIT: ddbe754894a0d15397ce77b0fe6be3fef9a291aa
+      VERSION: '0.9.8'
+      IMAGE: r1-arm64-local:0.9.8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.LOXILB_COMMIT }}
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Verify native runner and source identities
+        run: |
+          test "$(uname -m)" = aarch64
+          test -r /sys/kernel/btf/vmlinux
+          test "$(git rev-parse HEAD)" = "$LOXILB_COMMIT"
+          test "$(git rev-parse HEAD:loxilb-ebpf)" = "$EBPF_COMMIT"
+          test "$(git -C loxilb-ebpf rev-parse HEAD)" = "$EBPF_COMMIT"
+          test "$(git -C loxilb-ebpf rev-parse HEAD:libbpf)" = "$LIBBPF_COMMIT"
+          test "$(git -C loxilb-ebpf/libbpf rev-parse HEAD)" = "$LIBBPF_COMMIT"
+          git submodule status --recursive
+          printf 'LoxiLB=%s\neBPF=%s\nlibbpf=%s\nloxicmd=%s\n' \
+            "$LOXILB_COMMIT" "$EBPF_COMMIT" "$LIBBPF_COMMIT" "$LOXICMD_COMMIT"
+
+      - name: Build arm64 image locally on the runner
+        run: |
+          docker build --platform linux/arm64 --progress plain \
+            --build-arg "TAG=$LOXICMD_COMMIT" \
+            --build-arg "VERSION=$VERSION" \
+            --build-arg USE_DOCKER_BUILDX_ARM64=false \
+            --tag "$IMAGE" .
+
+      - name: Check image architecture and binary version
+        run: |
+          docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}}' "$IMAGE"
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$IMAGE")" = linux/arm64
+          version=$(docker run --rm --pull=never --network none --entrypoint /bin/sh "$IMAGE" -ec '
+            test -s /opt/loxilb/llb_kern_mon.o
+            exec /root/loxilb-io/loxilb/loxilb --version
+          ')
+          printf '%s\n' "$version"
+          awk -v expected="$VERSION" '
+            $1 == "loxilb" && $2 == "version:" && $3 == expected { found = 1 }
+            END { exit !found }
+          ' <<< "$version"

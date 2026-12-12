@@ -1,0 +1,268 @@
+# Generated from the versioned release workflow for this rehearsal.
+name: R1 ghcr rehearsal
+'on':
+  workflow_call:
+    inputs:
+      loxilb:
+        type: string
+        required: true
+      ebpf:
+        type: string
+        required: true
+      gitlinks:
+        type: string
+        required: true
+      receipt:
+        type: string
+        required: true
+      scenario:
+        type: string
+        required: true
+      releaseDispatch:
+        type: boolean
+        default: true
+      tagName:
+        type: string
+        default: 0.9.8.8
+      sourceTag:
+        type: string
+        default: a8e4983c785aa8c66c88cded34bfd298596638f7
+permissions:
+  contents: read
+env:
+  IMAGE_NAME: localhost/r1-rehearsal/loxilb
+  TARGET_TAG: ${{ inputs.releaseDispatch && inputs.tagName || 'latest' }}
+  BUILD_REF: ${{ inputs.releaseDispatch && inputs.sourceTag != '' && inputs.sourceTag || (inputs.releaseDispatch && inputs.tagName
+    != 'latest' && inputs.tagName || 'main') }}
+  RELEASE_VERSION: ${{ inputs.releaseDispatch && inputs.tagName != 'latest' && inputs.tagName || '' }}
+jobs:
+  r1:
+    name: r1
+    if: (github.repository == 'NLX-SeokHwanKong/loxilb' && inputs.releaseDispatch && inputs.tagName != 'latest') && inputs.scenario
+      != 'r1-skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      loxilb: ${{ steps.receipt.outputs.loxilb }}
+      ebpf: ${{ steps.receipt.outputs.ebpf }}
+      gitlinks: ${{ steps.receipt.outputs.gitlinks }}
+      receipt: ${{ steps.receipt.outputs.receipt }}
+    steps:
+    - name: Inject R1 job failure
+      if: inputs.scenario == 'r1-failed'
+      run: exit 71
+    - name: Forward the admission result
+      id: receipt
+      env:
+        SCENARIO: ${{ inputs.scenario }}
+        LOXILB: ${{ inputs.loxilb }}
+        EBPF: ${{ inputs.ebpf }}
+        GITLINKS: ${{ inputs.gitlinks }}
+        RECEIPT: ${{ inputs.receipt }}
+      run: |
+        case "$SCENARIO" in
+          missing-receipt) RECEIPT= ;;
+          wrong-sha) EBPF=0000000000000000000000000000000000000000 ;;
+        esac
+        printf 'loxilb=%s\nebpf=%s\ngitlinks=%s\nreceipt=%s\n' \
+          "$LOXILB" "$EBPF" "$GITLINKS" "$RECEIPT" >> "$GITHUB_OUTPUT"
+  build-amd64:
+    needs: r1
+    if: |
+      !cancelled() && github.repository == 'NLX-SeokHwanKong/loxilb'
+      && ((inputs.releaseDispatch && inputs.tagName != 'latest' && needs.r1.result == 'success')
+          || ((!inputs.releaseDispatch || inputs.tagName == 'latest') && needs.r1.result == 'skipped'))
+    runs-on: ubuntu-latest
+    name: build-amd64
+    steps:
+    - uses: actions/checkout@v4
+      if: env.RELEASE_VERSION == ''
+      with:
+        submodules: recursive
+        persist-credentials: false
+    - uses: actions/checkout@v4
+      if: env.RELEASE_VERSION != ''
+      with:
+        path: control
+        persist-credentials: false
+    - uses: actions/checkout@v4
+      if: env.RELEASE_VERSION != ''
+      with:
+        ref: ${{ inputs.scenario == 'wrong-checkout' && '953a0a5c56cf411f844613e9ede8001890c3739f' || needs.r1.outputs.loxilb
+          }}
+        path: source
+        submodules: recursive
+        persist-credentials: false
+    - name: Verify the approved build context before registry login
+      if: env.RELEASE_VERSION != ''
+      working-directory: source
+      env:
+        R1_GATE_RESULT: ${{ needs.r1.result }}
+        R1_LOXILB: ${{ needs.r1.outputs.loxilb }}
+        R1_EBPF: ${{ needs.r1.outputs.ebpf }}
+        R1_GITLINKS: ${{ needs.r1.outputs.gitlinks }}
+        R1_RECEIPT: ${{ needs.r1.outputs.receipt }}
+      run: bash ../control/tools/ci/check-r1-admission.sh verify-source
+    - name: Record GHCR login boundary
+      run: echo GHCR_LOGIN_REACHED
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@v3
+      if: inputs.scenario != 'arm64-failed'
+    - name: Inject architecture build outcome
+      if: inputs.scenario == 'arm64-failed'
+      run: echo 'Controlled successful amd64 sibling'
+    - name: Build local OCI image
+      id: build
+      uses: docker/build-push-action@v6
+      with:
+        context: ${{ env.RELEASE_VERSION != '' && 'source' || '.' }}
+        platforms: linux/amd64
+        build-args: |
+          TAG=${{ env.BUILD_REF }}
+          VERSION=${{ env.RELEASE_VERSION }}
+        outputs: type=oci,dest=${{ runner.temp }}/r1-image.tar
+      if: inputs.scenario != 'arm64-failed'
+    - name: Verify local OCI image
+      env:
+        IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+      run: python3 -B control/tools/ci/r1-no-publish-inspect.py "$RUNNER_TEMP/r1-image.tar" amd64 "$IMAGE_DIGEST"
+      if: inputs.scenario != 'arm64-failed'
+    - name: Export the digest
+      run: |
+        mkdir -p /tmp/digests
+        digest="${{ steps.build.outputs.digest }}"
+        touch "/tmp/digests/${digest#sha256:}"
+      if: inputs.scenario != 'arm64-failed'
+    - name: Upload the digest
+      uses: actions/upload-artifact@v4
+      with:
+        name: r1-ghcr-${{ inputs.scenario }}-digests-amd64
+        path: /tmp/digests/*
+        if-no-files-found: error
+        retention-days: 1
+      if: inputs.scenario != 'arm64-failed'
+    timeout-minutes: 60
+  build-arm64:
+    needs: r1
+    if: |
+      !cancelled() && github.repository == 'NLX-SeokHwanKong/loxilb'
+      && ((inputs.releaseDispatch && inputs.tagName != 'latest' && needs.r1.result == 'success')
+          || ((!inputs.releaseDispatch || inputs.tagName == 'latest') && needs.r1.result == 'skipped'))
+    runs-on: ubuntu-24.04-arm
+    name: build-arm64
+    steps:
+    - uses: actions/checkout@v4
+      if: env.RELEASE_VERSION == ''
+      with:
+        submodules: recursive
+        persist-credentials: false
+    - uses: actions/checkout@v4
+      if: env.RELEASE_VERSION != ''
+      with:
+        path: control
+        persist-credentials: false
+    - uses: actions/checkout@v4
+      if: env.RELEASE_VERSION != ''
+      with:
+        ref: ${{ inputs.scenario == 'wrong-checkout' && '953a0a5c56cf411f844613e9ede8001890c3739f' || needs.r1.outputs.loxilb
+          }}
+        path: source
+        submodules: recursive
+        persist-credentials: false
+    - name: Verify the approved build context before registry login
+      if: env.RELEASE_VERSION != ''
+      working-directory: source
+      env:
+        R1_GATE_RESULT: ${{ needs.r1.result }}
+        R1_LOXILB: ${{ needs.r1.outputs.loxilb }}
+        R1_EBPF: ${{ needs.r1.outputs.ebpf }}
+        R1_GITLINKS: ${{ needs.r1.outputs.gitlinks }}
+        R1_RECEIPT: ${{ needs.r1.outputs.receipt }}
+      run: bash ../control/tools/ci/check-r1-admission.sh verify-source
+    - name: Record GHCR login boundary
+      run: echo GHCR_LOGIN_REACHED
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@v3
+      if: inputs.scenario != 'arm64-failed'
+    - name: Inject architecture build outcome
+      if: inputs.scenario == 'arm64-failed'
+      run: |-
+        echo 'Controlled arm64 build failure'
+        exit 72
+    - name: Build local OCI image
+      id: build
+      uses: docker/build-push-action@v6
+      with:
+        context: ${{ env.RELEASE_VERSION != '' && 'source' || '.' }}
+        platforms: linux/arm64
+        build-args: |
+          TAG=${{ env.BUILD_REF }}
+          VERSION=${{ env.RELEASE_VERSION }}
+          USE_DOCKER_BUILDX_ARM64=false
+        outputs: type=oci,dest=${{ runner.temp }}/r1-image.tar
+      if: inputs.scenario != 'arm64-failed'
+    - name: Verify local OCI image
+      env:
+        IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+      run: python3 -B control/tools/ci/r1-no-publish-inspect.py "$RUNNER_TEMP/r1-image.tar" arm64 "$IMAGE_DIGEST"
+      if: inputs.scenario != 'arm64-failed'
+    - name: Export the digest
+      run: |
+        mkdir -p /tmp/digests
+        digest="${{ steps.build.outputs.digest }}"
+        touch "/tmp/digests/${digest#sha256:}"
+      if: inputs.scenario != 'arm64-failed'
+    - name: Upload the digest
+      uses: actions/upload-artifact@v4
+      with:
+        name: r1-ghcr-${{ inputs.scenario }}-digests-arm64
+        path: /tmp/digests/*
+        if-no-files-found: error
+        retention-days: 1
+      if: inputs.scenario != 'arm64-failed'
+    timeout-minutes: 60
+  merge-manifest:
+    if: |
+      !cancelled() && github.repository == 'NLX-SeokHwanKong/loxilb'
+      && needs.build-amd64.result == 'success' && needs.build-arm64.result == 'success'
+      && ((inputs.releaseDispatch && inputs.tagName != 'latest' && needs.r1.result == 'success')
+          || ((!inputs.releaseDispatch || inputs.tagName == 'latest') && needs.r1.result == 'skipped'))
+    runs-on: ubuntu-latest
+    name: merge-manifest
+    needs:
+    - r1
+    - build-amd64
+    - build-arm64
+    steps:
+    - uses: actions/checkout@v4
+      if: env.RELEASE_VERSION != ''
+      with:
+        persist-credentials: false
+    - name: Verify admission before publishing the manifest
+      if: env.RELEASE_VERSION != ''
+      env:
+        R1_GATE_RESULT: ${{ needs.r1.result }}
+        R1_LOXILB: ${{ needs.r1.outputs.loxilb }}
+        R1_EBPF: ${{ needs.r1.outputs.ebpf }}
+        R1_GITLINKS: ${{ needs.r1.outputs.gitlinks }}
+        R1_RECEIPT: ${{ needs.r1.outputs.receipt }}
+      run: bash tools/ci/check-r1-admission.sh check
+    - name: Record GHCR login boundary
+      run: echo GHCR_LOGIN_REACHED
+    - name: Download the per-arch digests
+      uses: actions/download-artifact@v4
+      with:
+        path: /tmp/digests
+        pattern: r1-ghcr-${{ inputs.scenario }}-digests-*
+        merge-multiple: true
+    - name: Record GHCR manifest boundary
+      working-directory: /tmp/digests
+      run: |
+        shopt -s nullglob
+        digests=(*)
+        [[ ${#digests[@]} == 2 ]]
+        for digest in "${digests[@]}"; do
+          [[ $digest =~ ^[0-9a-f]{64}$ ]]
+        done
+        printf 'GHCR_MANIFEST_REACHED %s %s\n' "${digests[@]}"
+    timeout-minutes: 60

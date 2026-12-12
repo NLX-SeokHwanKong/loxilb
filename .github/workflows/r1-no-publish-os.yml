@@ -1,0 +1,246 @@
+# Generated from the versioned release workflow for this rehearsal.
+name: R1 os rehearsal
+'on':
+  workflow_call:
+    inputs:
+      loxilb:
+        type: string
+        required: true
+      ebpf:
+        type: string
+        required: true
+      gitlinks:
+        type: string
+        required: true
+      receipt:
+        type: string
+        required: true
+      scenario:
+        type: string
+        required: true
+      releaseDispatch:
+        type: boolean
+        default: true
+      tagName:
+        type: string
+        default: 0.9.8.8
+      publishRelease:
+        type: boolean
+        default: true
+      buildVmImage:
+        type: boolean
+        default: false
+permissions:
+  contents: read
+env:
+  VERSIONED_RELEASE: ${{ github.repository == 'NLX-SeokHwanKong/loxilb' && inputs.publishRelease && inputs.tagName != '' &&
+    inputs.tagName != 'latest' }}
+  LOXICMD_COMMIT: a8e4983c785aa8c66c88cded34bfd298596638f7
+jobs:
+  r1:
+    name: r1
+    if: (github.repository == 'NLX-SeokHwanKong/loxilb' && inputs.publishRelease && inputs.tagName != '' && inputs.tagName
+      != 'latest') && inputs.scenario != 'r1-skipped'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      loxilb: ${{ steps.receipt.outputs.loxilb }}
+      ebpf: ${{ steps.receipt.outputs.ebpf }}
+      gitlinks: ${{ steps.receipt.outputs.gitlinks }}
+      receipt: ${{ steps.receipt.outputs.receipt }}
+    steps:
+    - name: Inject R1 job failure
+      if: inputs.scenario == 'r1-failed'
+      run: exit 71
+    - name: Forward the admission result
+      id: receipt
+      env:
+        SCENARIO: ${{ inputs.scenario }}
+        LOXILB: ${{ inputs.loxilb }}
+        EBPF: ${{ inputs.ebpf }}
+        GITLINKS: ${{ inputs.gitlinks }}
+        RECEIPT: ${{ inputs.receipt }}
+      run: |
+        case "$SCENARIO" in
+          missing-receipt) RECEIPT= ;;
+          wrong-sha) EBPF=0000000000000000000000000000000000000000 ;;
+        esac
+        printf 'loxilb=%s\nebpf=%s\ngitlinks=%s\nreceipt=%s\n' \
+          "$LOXILB" "$EBPF" "$GITLINKS" "$RECEIPT" >> "$GITHUB_OUTPUT"
+  build:
+    needs: r1
+    if: |
+      !cancelled()
+      && ((github.repository == 'NLX-SeokHwanKong/loxilb' && inputs.publishRelease && inputs.tagName != '' && inputs.tagName != 'latest' && needs.r1.result == 'success')
+          || ((github.repository != 'NLX-SeokHwanKong/loxilb' || !inputs.publishRelease || inputs.tagName == '' || inputs.tagName == 'latest') && needs.r1.result == 'skipped'))
+    name: build
+    env:
+      R1_GATE_RESULT: ${{ needs.r1.result }}
+      R1_LOXILB: ${{ needs.r1.outputs.loxilb }}
+      R1_EBPF: ${{ needs.r1.outputs.ebpf }}
+      R1_GITLINKS: ${{ needs.r1.outputs.gitlinks }}
+      R1_RECEIPT: ${{ needs.r1.outputs.receipt }}
+      RELEASE_TAG: v${{ inputs.tagName }}
+    runs-on: ubuntu-22.04
+    outputs:
+      versioned_release: ${{ steps.release-mode.outputs.versioned }}
+    steps:
+    - name: Record the release mode for the publish job
+      id: release-mode
+      run: echo "versioned=$VERSIONED_RELEASE" >> "$GITHUB_OUTPUT"
+    - uses: actions/checkout@v2
+      with:
+        submodules: recursive
+        persist-credentials: false
+    - uses: actions/checkout@v4
+      if: env.VERSIONED_RELEASE == 'true'
+      with:
+        ref: ${{ inputs.scenario == 'wrong-checkout' && '953a0a5c56cf411f844613e9ede8001890c3739f' || needs.r1.outputs.loxilb
+          }}
+        path: source
+        submodules: recursive
+        persist-credentials: false
+    - name: Verify the approved package source
+      if: env.VERSIONED_RELEASE == 'true'
+      working-directory: source
+      run: bash ../tools/ci/check-r1-admission.sh verify-source
+    - uses: actions/setup-python@v2
+    - uses: actions/setup-go@v3
+      with:
+        go-version: '>=1.18.0'
+    - name: Install Dependencies
+      run: sudo apt-get update  && sudo apt-get -y install clang llvm libelf-dev gcc-multilib libpcap-dev elfutils dwarves
+        git linux-tools-$(uname -r) libbsd-dev bridge-utils unzip build-essential bison flex iproute2 curl qemu-utils qemu-system-x86
+        cloud-image-utils libguestfs-tools
+    - name: Perform any pre-requisite operations
+      run: |
+        sudo mkdir -p /opt/loxilb/
+        sudo apt-get purge -y libssl-dev 2>&1 >> /dev/null  | true
+    - name: Prepare runner-local build tags
+      run: bash tools/ci/r1-no-publish-tags.sh build
+    - name: Verify the release tags are consistent
+      if: env.VERSIONED_RELEASE == 'true'
+      id: tags
+      working-directory: source
+      env:
+        TAGNAME: ${{ inputs.tagName }}
+      run: bash ../tools/ci/check-release-tags.sh "$TAGNAME" "$R1_LOXILB" "$R1_EBPF"
+    - name: Prepare packaging tools for a versioned release
+      if: env.VERSIONED_RELEASE == 'true'
+      env:
+        TOOLS_REVISION: a97685c815a828416a476b12e76a5820e47dc5a9
+      run: |
+        git init build-tools
+        git -C build-tools remote add origin https://github.com/loxilb-io/tools.git
+        git -C build-tools config remote.origin.pushurl DISABLED
+        git -C build-tools fetch --no-tags --depth 1 origin "$TOOLS_REVISION"
+        git -C build-tools checkout --detach "$TOOLS_REVISION"
+        git -C build-tools apply "$GITHUB_WORKSPACE/tools/ci/r1-packaging-tools.patch"
+    - name: Build Debian package from the approved source
+      if: env.VERSIONED_RELEASE == 'true'
+      working-directory: build-tools/pkg
+      env:
+        TAGNAME: ${{ inputs.tagName }}
+        R1_SOURCE: ${{ github.workspace }}/source
+        R1_CHECK: ${{ github.workspace }}/tools/ci/check-r1-admission.sh
+        R1_LOXICMD: ${{ steps.tags.outputs.loxicmd }}
+      run: make "major=$TAGNAME"
+    - name: Verify the packaged binary reports the requested version
+      if: env.VERSIONED_RELEASE == 'true'
+      env:
+        TAGNAME: ${{ inputs.tagName }}
+      run: |
+        # The release version lives in the git tag, not in the source tree, so
+        # this is what confirms the stamping actually happened. Run it before
+        # the qcow2 build so a mis-stamped binary fails in seconds rather than
+        # after the image build and smoke test.
+        deb_pkg="$(find build-tools/pkg -maxdepth 1 -type f -name '*.deb' | head -n 1)"
+        if [[ -z "$deb_pkg" ]]; then
+          echo "No deb package found under build-tools/pkg"
+          exit 1
+        fi
+
+        bash ./tools/ci/check-deb-version.sh "$deb_pkg" "$TAGNAME"
+    - name: Bind package outputs to the R1 source
+      if: env.VERSIONED_RELEASE == 'true'
+      env:
+        BUILD_VM: ${{ inputs.buildVmImage }}
+      run: |
+        bash tools/ci/check-r1-admission.sh package-receipt build-tools/pkg "$BUILD_VM" \
+          > build-tools/pkg/r1-package.receipt
+    - name: Prepare release artifacts list
+      run: |
+        echo "RELEASE_ARTIFACTS=build-tools/pkg/*.deb" >> "$GITHUB_ENV"
+        if ls build-tools/pkg/*.qcow2 >/dev/null 2>&1; then
+          echo "RELEASE_ARTIFACTS=build-tools/pkg/*.deb,build-tools/pkg/*.qcow2,build-tools/pkg/*.qcow2.sha256" >> "$GITHUB_ENV"
+        fi
+    - name: Upload build artifacts to workflow run
+      if: inputs.releaseDispatch
+      uses: actions/upload-artifact@v4
+      with:
+        name: r1-os-${{ github.run_id }}-${{ inputs.scenario }}
+        path: |
+          build-tools/pkg/*.deb
+          build-tools/pkg/r1-package.receipt
+        if-no-files-found: error
+    timeout-minutes: 60
+  publish-release:
+    name: publish-${{ matrix.target }}
+    needs:
+    - r1
+    - build
+    if: needs.r1.result == 'success' && needs.build.outputs.versioned_release == 'true'
+    env:
+      RELEASE_TAG: v${{ inputs.tagName }}
+      R1_GATE_RESULT: ${{ needs.r1.result }}
+      R1_LOXILB: ${{ needs.r1.outputs.loxilb }}
+      R1_EBPF: ${{ needs.r1.outputs.ebpf }}
+      R1_GITLINKS: ${{ needs.r1.outputs.gitlinks }}
+      R1_RECEIPT: ${{ needs.r1.outputs.receipt }}
+    runs-on: ubuntu-22.04
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - name: Download the artifacts built above
+      uses: actions/download-artifact@v4
+      with:
+        name: r1-os-${{ github.run_id }}-${{ inputs.scenario }}
+        path: dist
+    - name: Inject changed Debian bytes
+      if: matrix.target == 'changed-deb'
+      run: |
+        shopt -s nullglob
+        files=(dist/*.deb)
+        [[ ${#files[@]} == 1 ]]
+        printf 'controlled artifact change\n' >> "${files[0]}"
+    - name: Verify the exact packages approved for publication
+      env:
+        BUILD_VM: ${{ inputs.buildVmImage }}
+      run: |
+        bash tools/ci/check-r1-admission.sh package-receipt dist "$BUILD_VM" > "$RUNNER_TEMP/r1-package.receipt"
+        cmp "$RUNNER_TEMP/r1-package.receipt" dist/r1-package.receipt
+    - name: Prepare release artifacts list
+      run: |
+        echo "RELEASE_ARTIFACTS=dist/*.deb" >> "$GITHUB_ENV"
+        if ls dist/*.qcow2 >/dev/null 2>&1; then
+          echo "RELEASE_ARTIFACTS=dist/*.deb,dist/*.qcow2,dist/*.qcow2.sha256" >> "$GITHUB_ENV"
+        fi
+    - name: Prepare runner-local publication tag
+      env:
+        TARGET_CASE: ${{ matrix.target }}
+      run: bash tools/ci/r1-no-publish-tags.sh "$TARGET_CASE"
+    - name: Verify the release tag still names the tested source
+      run: bash tools/ci/check-release-tags.sh --verify-publish-target "$RELEASE_TAG" "$R1_LOXILB"
+    - name: Record OS attachment boundary
+      run: echo OS_ATTACHMENT_REACHED
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+        - match
+        - changed-deb
+        - tag-moved
+        - tag-deleted
+        - tag-lookup-failed

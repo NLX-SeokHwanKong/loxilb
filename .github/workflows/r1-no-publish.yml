@@ -1,0 +1,45 @@
+name: R1 release-gate rehearsal
+
+on:
+  push:
+    branches: [codex/r1-release-gate-no-publish]
+
+permissions:
+  contents: read
+
+jobs:
+  admission:
+    if: github.repository == 'NLX-SeokHwanKong/loxilb'
+    uses: ./.github/workflows/r1-admission.yml
+    with:
+      source: a70004efcbd102d75d008104575651ffdf9f9148
+
+  ghcr:
+    needs: admission
+    name: ghcr-${{ matrix.scenario }}
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [pass, r1-failed, r1-skipped, missing-receipt, wrong-sha, wrong-checkout, arm64-failed]
+    uses: ./.github/workflows/r1-no-publish-ghcr.yml
+    with:
+      scenario: ${{ matrix.scenario }}
+      loxilb: ${{ needs.admission.outputs.loxilb }}
+      ebpf: ${{ needs.admission.outputs.ebpf }}
+      gitlinks: ${{ needs.admission.outputs.gitlinks }}
+      receipt: ${{ needs.admission.outputs.receipt }}
+
+  os:
+    needs: admission
+    name: os-${{ matrix.scenario }}
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [pass, r1-failed, r1-skipped, missing-receipt, wrong-sha, wrong-checkout]
+    uses: ./.github/workflows/r1-no-publish-os.yml
+    with:
+      scenario: ${{ matrix.scenario }}
+      loxilb: ${{ needs.admission.outputs.loxilb }}
+      ebpf: ${{ needs.admission.outputs.ebpf }}
+      gitlinks: ${{ needs.admission.outputs.gitlinks }}
+      receipt: ${{ needs.admission.outputs.receipt }}
